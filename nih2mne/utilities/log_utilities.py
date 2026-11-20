@@ -176,6 +176,50 @@ def log_to_longform_standard(corrected_log, *, condition_columns=None) -> pd.Dat
             .sort_values(["onset", "_row", "_column"])[columns].reset_index(drop=True))
 
 
+def log_messages_to_longform_standard(corrected_log) -> pd.DataFrame:
+    """Convert corrected message timing to standard logfile events.
+
+    Standard means ``[trial, onset, condition, channel]``. Pass
+    ``find_time_offset(...).corrected_log``: onset comes from
+    ``msg1_text.started``, condition is ``f"message_{msg1}_{msg2}"``, trial
+    is 0, and channel is LOGFILE. Message text, including spaces and
+    punctuation, is preserved. No additional timing correction is applied.
+
+    Rows with missing times or missing/blank message components are omitted.
+    Invalid nonmissing times raise ValueError identifying source row positions.
+    Output is sorted by onset, preserving source order for ties. The input
+    dataframe is unchanged; missing required columns raise ValueError.
+    """
+    if not corrected_log.columns.is_unique:
+        raise ValueError("Corrected logfile column names must be unique")
+    for column in ("msg1", "msg2", "msg1_text.started"):
+        if column not in corrected_log:
+            raise ValueError(f"Missing logfile column: {column}")
+
+    def message_condition(first, second):
+        if any(pd.isna(value) or not str(value).strip() for value in (first, second)):
+            return None
+        return f"message_{first}_{second}"
+
+    source = corrected_log["msg1_text.started"]
+    times = pd.to_numeric(source, errors="coerce").to_numpy(dtype=float, na_value=np.nan)
+    invalid = source.notna().to_numpy() & ~np.isfinite(times)
+    if invalid.any():
+        rows = np.flatnonzero(invalid).tolist()
+        raise ValueError(
+            f"'msg1_text.started' must contain finite numeric seconds or missing values; rows {rows}"
+        )
+    conditions = np.array([
+        message_condition(first, second)
+        for first, second in zip(corrected_log["msg1"], corrected_log["msg2"])
+    ], dtype=object)
+    valid = np.isfinite(times) & pd.notna(conditions)
+    return (pd.DataFrame({
+        "trial": np.zeros(valid.sum(), dtype=int), "onset": times[valid],
+        "condition": conditions[valid], "channel": "LOGFILE",
+    }).sort_values("onset", kind="stable").reset_index(drop=True))
+
+
 def find_time_offset(
     logfile, meg_filename, log_code, onset_time, *, method="middle",
     time_columns=None, output_file=None, offset_error=0.020,

@@ -330,3 +330,61 @@ def test_corrected_events_offset_workflow(tmp_path, monkeypatch):
     )
     assert events.onset.tolist() == [11, 21, 31]
     assert events.condition.tolist() == ['win', 'lose', 'neutral']
+
+
+def test_message_events_format_sort_and_preserve_input():
+    source = pd.DataFrame({
+        'msg1_text.started': ['2', '-1', '2'],
+        'msg1': ['MISS!', ' Neutral ', 'Win'], 'msg2': ['+$0', ' $0 ', '+$5'],
+        'other.started': [100, 200, 300],
+    }, index=[5, 5, 2])
+    original = source.copy(deep=True)
+    events = log_utilities.log_messages_to_longform_standard(source)
+    expected = pd.DataFrame({
+        'trial': [0, 0, 0], 'onset': [-1., 2., 2.],
+        'condition': ['message_ Neutral _ $0 ', 'message_MISS!_+$0', 'message_Win_+$5'],
+        'channel': ['LOGFILE'] * 3,
+    })
+    pd.testing.assert_frame_equal(events, expected)
+    pd.testing.assert_frame_equal(source, original)
+
+
+@pytest.mark.parametrize('empty', [False, True])
+def test_message_events_missing_values_and_empty(empty):
+    source = pd.DataFrame({
+        'msg1_text.started': [None, 1, 2, 3, 4, 5],
+        'msg1': ['a', None, '', 'a', 'a', '  '],
+        'msg2': ['b', 'b', 'b', None, '  ', 'b'],
+    })
+    if empty:
+        source = source.iloc[:0]
+    events = log_utilities.log_messages_to_longform_standard(source)
+    assert events.empty
+    assert list(events.columns) == ['trial', 'onset', 'condition', 'channel']
+
+
+@pytest.mark.parametrize('column', ['msg1', 'msg2', 'msg1_text.started'])
+def test_message_events_missing_columns(column):
+    source = pd.DataFrame({'msg1': ['a'], 'msg2': ['b'], 'msg1_text.started': [1]}).drop(columns=column)
+    with pytest.raises(ValueError, match=f'Missing logfile column: {column}'):
+        log_utilities.log_messages_to_longform_standard(source)
+
+
+@pytest.mark.parametrize('value', ['bad', float('inf'), float('-inf')])
+def test_message_events_invalid_times(value):
+    source = pd.DataFrame({'msg1': ['a', None], 'msg2': ['b', None],
+                           'msg1_text.started': [1, value]})
+    with pytest.raises(ValueError, match=r'msg1_text.started.*rows \[1\]'):
+        log_utilities.log_messages_to_longform_standard(source)
+
+
+def test_message_events_corrected_workflow(tmp_path, monkeypatch):
+    logfile = tmp_path / 'messages.csv'
+    pd.DataFrame({'Code': [8, 16, 32], 'cue.started': [10, 20, 30],
+                  'msg1_text.started': [12, 22, 32], 'msg1': ['MISS!', 'Win', 'Neutral'],
+                  'msg2': ['+$0', '+$5', '$0']}).to_csv(logfile, index=False)
+    _trigger_events(monkeypatch, [11, 21, 31], ['8', '16', '32'])
+    result = log_utilities.find_time_offset(logfile, 'recording.ds', 'Code', 'cue.started')
+    events = log_utilities.log_messages_to_longform_standard(result.corrected_log)
+    assert events.onset.tolist() == [13, 23, 33]
+    assert events.condition.tolist() == ['message_MISS!_+$0', 'message_Win_+$5', 'message_Neutral_$0']
