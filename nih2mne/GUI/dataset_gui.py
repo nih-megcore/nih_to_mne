@@ -64,6 +64,21 @@ _MOVEMENT_COORDINATE_COLUMNS = {
     'nas': ('nas_x', 'nas_y', 'nas_z'),
 }
 
+_MOVEMENT_PASS_THRESHOLD_CM = 0.5
+_TILE_STATUS_COLORS = {
+    'green': '#2ecc71',
+    'yellow': '#f1c40f',
+    'red': '#e74c3c',
+}
+
+
+def _set_tile_status_bar(status_bar, status, reason):
+    """Set a tile's status color and expose its meaning as a tooltip."""
+    color = _TILE_STATUS_COLORS[status]
+    status_bar.setStyleSheet(f'background-color: {color};')
+    status_bar.setToolTip(f'{status.capitalize()}: {reason}')
+    status_bar.setAccessibleName(f'{status.capitalize()} dataset status')
+
 
 def _format_movement_file(dframe, movement):
     """Format the movement assessment and localizer coordinates."""
@@ -947,6 +962,62 @@ class InputDatasetTile(QtWidgets.QWidget):
             status_text += self._qa_status + ': '
         
         self.ui.lbl_Status.setText(f'STATUS: {status_text}')
+        self._refresh_status_bar()
+
+    def _tile_status(self):
+        """Return the aggregate color and explanation for this dataset."""
+        if self._trigproc_error not in (None, False, ''):
+            return 'red', 'trigger processing failed.'
+        if self._qa_status.startswith('QA ERROR'):
+            return 'red', 'event QA could not be completed.'
+        if (
+            self._qa_result is not None
+            and str(self._qa_result.get('overall', '')).lower() == 'fail'
+        ):
+            return 'red', 'event QA failed.'
+
+        proc_file = self.ui.ProcFileComboBox.currentText().strip()
+        marker_present = (Path(self.fname) / 'MarkerFile.mrk').is_file()
+        qa_passed = (
+            self._qa_result is not None
+            and str(self._qa_result.get('overall', '')).lower() == 'pass'
+        )
+        movement_passed = (
+            isinstance(self.head_movement, Number)
+            and self.head_movement < _MOVEMENT_PASS_THRESHOLD_CM
+        )
+        if (
+            self._trigproc_script_present
+            and proc_file
+            and marker_present
+            and self._qa_file is not None
+            and qa_passed
+            and movement_passed
+        ):
+            return (
+                'green',
+                'QA passed, movement is below 0.5 cm, and processing and '
+                'marker files are present.',
+            )
+
+        if not self._trigproc_script_present or not proc_file:
+            reason = 'no trigger-processing file is available.'
+        elif not marker_present:
+            reason = 'MarkerFile.mrk is missing.'
+        elif self._qa_file is None:
+            reason = 'no compatible QA file is available.'
+        elif self._qa_result is None:
+            reason = 'QA has not completed successfully.'
+        elif not isinstance(self.head_movement, Number):
+            reason = 'movement is unavailable.'
+        else:
+            reason = 'movement is 0.5 cm or greater.'
+        return 'yellow', reason
+
+    def _refresh_status_bar(self):
+        """Refresh the colored summary bar from the tile's current state."""
+        status, reason = self._tile_status()
+        _set_tile_status_bar(self.ui.statusBar, status, reason)
         
     def set_events_label(self):
         'Extract the annotations and list the counts in EventInfo'
@@ -1054,6 +1125,7 @@ class InputDatasetTile(QtWidgets.QWidget):
         self._qa_result = None
         self.ui.pb_ReviewQAFails.hide()
         self._qa_status = '' if self._qa_file else 'No QA File'
+        self._refresh_status_bar()
 
     def qa_events(self, show_error_dialog=True):
         """Run the selected event QA file and refresh tile status."""
@@ -1173,6 +1245,11 @@ class ErrorDatasetTile(QtWidgets.QWidget):
         self.error_code = error_code
         self.error_type = error_type
         self.set_status_label() 
+        _set_tile_status_bar(
+            self.ui.statusBar,
+            'red',
+            'the dataset tile could not be initialized.',
+        )
         
         ## Launch Error Code
         self.ui.pb_ReviewError.clicked.connect(self.show_error)

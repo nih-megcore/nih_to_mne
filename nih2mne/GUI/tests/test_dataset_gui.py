@@ -1150,6 +1150,119 @@ def test_dataset_tile_selects_qa_for_proc_version_and_places_buttons(
         tile.close()
 
 
+def test_dataset_tile_status_bar_is_leftmost_and_defaults_yellow(
+        tmp_path, monkeypatch, qapp):
+    tile = _make_dataset_tile(
+        tmp_path,
+        monkeypatch,
+        qapp,
+        ('hariri_v2.py', 'hariri_v2.qa'),
+    )
+
+    try:
+        assert tile.ui.verticalLayout_2.indexOf(tile.ui.statusBar) == 0
+        assert tile.ui.verticalLayout_2.indexOf(tile.ui.frame) == 1
+        assert tile.ui.statusBar.minimumWidth() == 10
+        assert tile.ui.statusBar.maximumWidth() == 10
+        assert dataset_gui._TILE_STATUS_COLORS['yellow'] in (
+            tile.ui.statusBar.styleSheet()
+        )
+        assert 'MarkerFile.mrk is missing' in tile.ui.statusBar.toolTip()
+    finally:
+        tile.close()
+
+
+def test_dataset_tile_status_bar_is_yellow_without_trigger_file(
+        tmp_path, monkeypatch, qapp):
+    tile = _make_dataset_tile(
+        tmp_path,
+        monkeypatch,
+        qapp,
+        ('hariri_v2.qa',),
+    )
+
+    try:
+        assert dataset_gui._TILE_STATUS_COLORS['yellow'] in (
+            tile.ui.statusBar.styleSheet()
+        )
+        assert 'no trigger-processing file' in tile.ui.statusBar.toolTip()
+    finally:
+        tile.close()
+
+
+def test_dataset_tile_status_bar_uses_aggregate_processing_state(
+        tmp_path, monkeypatch, qapp):
+    tile = _make_dataset_tile(
+        tmp_path,
+        monkeypatch,
+        qapp,
+        ('hariri_v2.py', 'hariri_v2.qa'),
+    )
+    dataset_path = tmp_path / 'SUBJ_hariri_20260101_001.ds'
+    dataset_path.mkdir()
+    (dataset_path / 'MarkerFile.mrk').touch()
+    tile.fname = str(dataset_path)
+
+    try:
+        tile._qa_result = {'overall': 'pass'}
+        tile.head_movement = 0.49
+        tile._refresh_status_bar()
+        assert dataset_gui._TILE_STATUS_COLORS['green'] in (
+            tile.ui.statusBar.styleSheet()
+        )
+        assert tile.ui.statusBar.toolTip().startswith('Green:')
+
+        tile.head_movement = 0.5
+        tile._refresh_status_bar()
+        assert dataset_gui._TILE_STATUS_COLORS['yellow'] in (
+            tile.ui.statusBar.styleSheet()
+        )
+        assert '0.5 cm or greater' in tile.ui.statusBar.toolTip()
+
+        tile._qa_result = {'overall': 'fail'}
+        tile._refresh_status_bar()
+        assert dataset_gui._TILE_STATUS_COLORS['red'] in (
+            tile.ui.statusBar.styleSheet()
+        )
+        assert 'event QA failed' in tile.ui.statusBar.toolTip()
+
+        tile._qa_result = None
+        tile._qa_status = 'QA ERROR hariri_v2.qa'
+        tile._refresh_status_bar()
+        assert dataset_gui._TILE_STATUS_COLORS['red'] in (
+            tile.ui.statusBar.styleSheet()
+        )
+        assert 'could not be completed' in tile.ui.statusBar.toolTip()
+
+        tile._qa_status = ''
+        tile._trigproc_error = True
+        tile._refresh_status_bar()
+        assert dataset_gui._TILE_STATUS_COLORS['red'] in (
+            tile.ui.statusBar.styleSheet()
+        )
+        assert 'trigger processing failed' in tile.ui.statusBar.toolTip()
+    finally:
+        tile.close()
+
+
+def test_error_dataset_tile_has_leftmost_red_status_bar(qapp):
+    tile = dataset_gui.ErrorDatasetTile(
+        fname='/data/broken.ds',
+        error_type='Read error',
+        error_code='could not read dataset',
+    )
+
+    try:
+        assert tile.ui.verticalLayout_2.indexOf(tile.ui.statusBar) == 0
+        assert tile.ui.verticalLayout_2.indexOf(tile.ui.frame) == 1
+        assert dataset_gui._TILE_STATUS_COLORS['red'] in (
+            tile.ui.statusBar.styleSheet()
+        )
+        assert 'could not be initialized' in tile.ui.statusBar.toolTip()
+    finally:
+        tile.close()
+
+
 def test_dataset_tile_qa_status_and_review_popup(
         tmp_path, monkeypatch, qapp):
     tile = _make_dataset_tile(
@@ -1276,6 +1389,9 @@ def test_dataset_tile_disables_qa_without_compatible_file(
         assert tile._qa_file is None
         assert not tile.ui.pb_QAEvts.isEnabled()
         assert 'No QA File' in tile.ui.lbl_Status.text()
+        assert dataset_gui._TILE_STATUS_COLORS['yellow'] in (
+            tile.ui.statusBar.styleSheet()
+        )
     finally:
         tile.close()
 
