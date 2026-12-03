@@ -29,6 +29,7 @@ from nih2mne.GUI.qt_compat import QtCore, QtGui, QtWidgets
 
 pyqtSignal = QtCore.pyqtSignal
 import argparse
+from dataclasses import dataclass
 from html import escape
 import importlib
 import logging
@@ -51,6 +52,7 @@ from nih2mne.utilities.qa_runner import (
     run_qa_file,
 )
 import shutil
+import subprocess
 import copy
 import numpy as np
 
@@ -84,6 +86,96 @@ _QT_TRANSPARENT_FOR_MOUSE = getattr(
     getattr(QtCore.Qt, 'WidgetAttribute', QtCore.Qt),
     'WA_TransparentForMouseEvents',
 )
+
+_WINDOW_TITLE = 'MEG Dataset GUI'
+
+
+@dataclass(frozen=True)
+class _PreparedDataset:
+    """Data gathered off the GUI thread for one dataset tile."""
+
+    fname: str
+    raw: object
+    head_movement: object
+    early_termination: bool
+
+
+@dataclass(frozen=True)
+class _BatchJob:
+    """Widget-free description of one Encode+QA operation."""
+
+    fname: str
+    taskname: str | None = None
+    trigfile_dir: str | None = None
+    trigfile: str | None = None
+    qa_file: str | None = None
+    initialization_error: str | None = None
+
+
+@dataclass(frozen=True)
+class _BatchOutcome:
+    """Result returned to the GUI thread after one batch job."""
+
+    raw: object = None
+    processed: bool | None = None
+    qa_result: object = None
+    qa_error: str | None = None
+    error: str | None = None
+
+
+class _WorkerSignals(QtCore.QObject):
+    """Signals shared by the serialized GUI background tasks."""
+
+    item_finished = pyqtSignal(int, object, object)
+    finished = pyqtSignal()
+
+
+class _DatasetLoadTask(QtCore.QRunnable):
+    """Prepare dropped datasets without blocking the Qt event loop."""
+
+    def __init__(self, filenames):
+        super().__init__()
+        self.filenames = tuple(filenames)
+        self.signals = _WorkerSignals()
+
+    @QtCore.pyqtSlot()
+    def run(self):
+        try:
+            for index, fname in enumerate(self.filenames):
+                try:
+                    prepared = _prepare_dataset(fname)
+                    error = None
+                except BaseException as exc:
+                    logger.exception('Could not prepare dataset %s', fname)
+                    prepared = None
+                    error = (type(exc), str(exc))
+                self.signals.item_finished.emit(index, prepared, error)
+        finally:
+            self.signals.finished.emit()
+
+
+class _EncodeQATask(QtCore.QRunnable):
+    """Run one serialized Encode+QA batch outside the GUI thread."""
+
+    def __init__(self, jobs):
+        super().__init__()
+        self.jobs = tuple(jobs)
+        self.signals = _WorkerSignals()
+
+    @QtCore.pyqtSlot()
+    def run(self):
+        try:
+            for index, job in enumerate(self.jobs):
+                try:
+                    outcome = _run_batch_job(job)
+                except BaseException as error:
+                    logger.exception(
+                        'Unexpected Encode+QA failure for %s', job.fname
+                    )
+                    outcome = _BatchOutcome(error=str(error))
+                self.signals.item_finished.emit(index, outcome, None)
+        finally:
+            self.signals.finished.emit()
 
 
 def _red_barred_html(text):
@@ -146,6 +238,129 @@ def _write_movement_file(dataset_path, dframe, movement):
     except FileExistsError:
         return False
     return True
+
+
+def _load_meg_file(fname):
+    """Read CTF metadata without preloading the complete recording."""
+    return mne.io.read_raw_ctf(
+        fname,
+        preload=False,
+        system_clock='ignore',
+        clean_names=True,
+    )
+
+
+def _compute_dataset_movement(fname):
+    """Return the movement assessment for a dataset path."""
+    if shutil.which('calcHeadPos') is None:
+        return 'NoCTFCode'
+
+    has_hz = op.exists(op.join(fname, 'hz.ds'))
+    has_hz2 = op.exists(op.join(fname, 'hz2.ds'))
+    if has_hz and has_hz2:
+        try:
+            dframe = get_localizer_dframe(fname)
+            movement = compute_movement(dframe)['Max']
+        except Exception:
+            return 'Mvt - Hz Read Error'
+        if isinstance(movement, Number):
+            try:
+                _write_movement_file(fname, dframe, movement)
+            except Exception:
+                logger.warning(
+                    'Could not write movement assessment for %s',
+                    fname,
+                    exc_info=True,
+                )
+        return movement
+    if not has_hz:
+        return 'No hz.ds'
+    return 'No hz2.ds'
+
+
+def _detect_early_termination(raw):
+    """Read the recording tail and report whether it contains only zeros."""
+    tmp = raw.copy().pick('meg')
+    max_time = tmp.times[-1]
+    if max_time < 10:
+        return False
+    tmp.crop(max_time - 10, None)
+    tmp.load_data()
+    return bool(np.asarray(tmp._data).sum() == 0.0)
+
+
+def _prepare_dataset(fname):
+    """Collect expensive tile state without creating any Qt widgets."""
+    normalized = str(fname).rstrip('/')
+    raw = _load_meg_file(normalized)
+    return _PreparedDataset(
+        fname=normalized,
+        raw=raw,
+        head_movement=_compute_dataset_movement(normalized),
+        early_termination=_detect_early_termination(raw),
+    )
+
+
+def _run_trigger_processing(fname, trigfile_dir, trigfile):
+    """Run trigger processing and return success plus refreshed raw data."""
+    if not trigfile:
+        return False, None
+    trigfile_path = op.join(trigfile_dir, trigfile)
+    if trigfile.endswith('.py'):
+        cmd = [sys.executable, trigfile_path, fname]
+    else:
+        print(
+            'This file does not end with .py - It is required to have '
+            'executable permissions'
+        )
+        print(
+            'If an error occurs, this can be accomplished on the '
+            f'commandline with:  chmod +x {trigfile_path}'
+        )
+        cmd = [trigfile_path, fname]
+    completed = subprocess.run(cmd)
+    raw = _load_meg_file(fname)
+    return completed.returncode == 0, raw
+
+
+def _run_batch_job(job):
+    """Execute one widget-free Encode+QA job."""
+    if job.initialization_error is not None:
+        return _BatchOutcome(error=job.initialization_error)
+    try:
+        processed, raw = _run_trigger_processing(
+            job.fname,
+            job.trigfile_dir,
+            job.trigfile,
+        )
+    except Exception as error:
+        logger.exception('Encode+QA failed for dataset %s', job.fname)
+        return _BatchOutcome(error=str(error))
+
+    if not processed:
+        return _BatchOutcome(raw=raw, processed=False)
+    if job.qa_file is None:
+        return _BatchOutcome(raw=raw, processed=True)
+
+    try:
+        qa_result = run_qa_file(
+            job.fname,
+            job.qa_file,
+            task=job.taskname,
+            logger=logger,
+        )
+    except Exception as error:
+        logger.exception('Event QA failed for %s', job.fname)
+        return _BatchOutcome(
+            raw=raw,
+            processed=True,
+            qa_error=str(error),
+        )
+    return _BatchOutcome(
+        raw=raw,
+        processed=True,
+        qa_result=qa_result,
+    )
 
 
 class _ConfigCreationDeclined(Exception):
@@ -544,6 +759,7 @@ class GUI_MainWindow(QtWidgets.QMainWindow):
         super().__init__(parent)
         self.ui = Ui_MainWindow()
         self.ui.setupUi(self)
+        self.setWindowTitle(_WINDOW_TITLE)
         self.log_path = log_path
         self.bids_root = (
             str(Path(bids_root).expanduser().resolve())
@@ -559,6 +775,14 @@ class GUI_MainWindow(QtWidgets.QMainWindow):
         self.ui.pb_ReviewResults.hide()
         self.ui.pb_LaunchBidsCreator.clicked.connect(self.open_bids_creator)
         self._last_batch_results = ()
+        self._busy = False
+        self._operation_total = 0
+        self._operation_complete = 0
+        self._active_task = None
+        # Each operation is one QRunnable that processes its files serially.
+        # The global pool lets an in-flight worker finish safely if this
+        # window is closed while processing.
+        self._thread_pool = QtCore.QThreadPool.globalInstance()
 
         #### <<< 
         
@@ -570,35 +794,91 @@ class GUI_MainWindow(QtWidgets.QMainWindow):
         
     
     def dragEnterEvent(self, event):
-        if event.mimeData().hasUrls():
+        if not self._busy and event.mimeData().hasUrls():
             event.acceptProposedAction()        
         
     def dropEvent(self, event):
+        if self._busy:
+            event.ignore()
+            return
         self.meg_files = [url.toLocalFile() for url in event.mimeData().urls()]
         print(f"Dropped: {', '.join(self.meg_files)}")
         self.populate_file_tiles()
         
     def populate_file_tiles(self):
+        """Prepare and add the most recently dropped files asynchronously."""
+        if self._busy or not self.meg_files:
+            return
         self._invalidate_batch_results()
-        for i in self.meg_files: 
+        self._begin_operation(len(self.meg_files))
+        task = _DatasetLoadTask(self.meg_files)
+        task.signals.item_finished.connect(self._load_item_finished)
+        task.signals.finished.connect(self._load_finished)
+        self._active_task = task
+        self._thread_pool.start(task)
+
+    def _load_item_finished(self, index, prepared, error):
+        """Create a tile on the GUI thread from one worker result."""
+        fname = self.meg_files[index]
+        if error is None:
             try:
-                # Instantiate a filename tile
-                _tmp_tile = InputDatasetTile(fname=i)
-            except BaseException as e:
-                logger.exception('Could not prepare dataset %s', i)
-                # Instantiate a NULL/ERROR tile
-                _tmp_tile = ErrorDatasetTile(fname=i, 
-                                             error_type=type(e), 
-                                             error_code=str(e))
-            
-            # Add signal propagation from tile to MainWindow class
-            _tmp_tile.close_clicked.connect(self.handle_close_request)
-            
-            # Do the weird Qt List Item/ItemWidget add
-            item = QtWidgets.QListWidgetItem()
-            item.setSizeHint(_tmp_tile.sizeHint())
-            self.ui.scrollAreaWidgetContents.addItem(item)
-            self.ui.scrollAreaWidgetContents.setItemWidget(item, _tmp_tile)
+                tile = InputDatasetTile(fname=fname, prepared=prepared)
+            except BaseException as exc:
+                logger.exception('Could not create dataset tile for %s', fname)
+                tile = ErrorDatasetTile(
+                    fname=fname,
+                    error_type=type(exc),
+                    error_code=str(exc),
+                )
+        else:
+            error_type, error_code = error
+            tile = ErrorDatasetTile(
+                fname=fname,
+                error_type=error_type,
+                error_code=error_code,
+            )
+        self._add_tile(tile)
+        self._advance_progress()
+
+    def _load_finished(self):
+        self._finish_operation()
+
+    def _add_tile(self, tile):
+        """Append one initialized dataset tile to the list widget."""
+        tile.close_clicked.connect(self.handle_close_request)
+        item = QtWidgets.QListWidgetItem()
+        item.setSizeHint(tile.sizeHint())
+        self.ui.scrollAreaWidgetContents.addItem(item)
+        self.ui.scrollAreaWidgetContents.setItemWidget(item, tile)
+
+    def _begin_operation(self, total):
+        """Lock application controls and initialize title-bar progress."""
+        self._busy = True
+        self._operation_total = total
+        self._operation_complete = 0
+        self.ui.centralwidget.setEnabled(False)
+        self.ui.FileDrop.setAcceptDrops(False)
+        self.setWindowTitle(f'{_WINDOW_TITLE} (0% complete)')
+
+    def _advance_progress(self):
+        self._operation_complete += 1
+        total = max(self._operation_total, 1)
+        percent = (self._operation_complete * 100) // total
+        self.setWindowTitle(f'{_WINDOW_TITLE} ({percent}% complete)')
+
+    def _finish_operation(self):
+        """Show completion, then restore the normal interactive state."""
+        self.setWindowTitle(f'{_WINDOW_TITLE} (100% complete)')
+        self._active_task = None
+        QtCore.QTimer.singleShot(0, self._restore_idle_state)
+
+    def _restore_idle_state(self):
+        self._busy = False
+        self._operation_total = 0
+        self._operation_complete = 0
+        self.ui.FileDrop.setAcceptDrops(True)
+        self.ui.centralwidget.setEnabled(True)
+        self.setWindowTitle(_WINDOW_TITLE)
             
     def clear_all_entries(self):
         '''Delete all of the entries in the dataset list'''
@@ -618,62 +898,88 @@ class GUI_MainWindow(QtWidgets.QMainWindow):
         return fname_list
 
     def encode_and_qa_all(self):
-        '''Run trigger processing for every processable dataset tile.'''
+        '''Run trigger processing and QA serially outside the GUI thread.'''
+        if self._busy:
+            return
         self._invalidate_batch_results()
-        batch_results = []
         listwidget = self.ui.scrollAreaWidgetContents
+        if listwidget.count() == 0:
+            return
+
+        self._batch_tiles = []
+        jobs = []
         for i in range(listwidget.count()):
             item = listwidget.item(i)
             tile = listwidget.itemWidget(item)
-            trigprocess = getattr(tile, 'trigprocess', None)
-            if not callable(trigprocess):
+            self._batch_tiles.append(tile)
+            if not isinstance(tile, InputDatasetTile):
                 error = getattr(
                     tile,
                     'error_code',
                     'Dataset tile could not be initialized.',
                 )
-                batch_results.append(
-                    self._batch_result_for_tile(tile, error=str(error))
-                )
-                continue
-            try:
-                processed = trigprocess()
-            except Exception as error:
-                logger.exception(
-                    'Encode+QA failed for dataset %s',
-                    getattr(tile, 'fname', '<unknown>'),
-                )
-                batch_results.append(
-                    self._batch_result_for_tile(tile, error=str(error))
-                )
-                continue
-
-            if processed is False or getattr(tile, '_trigproc_error', False):
-                batch_results.append(self._batch_result_for_tile(
-                    tile,
-                    error='Trigger processing failed; event QA was not run.',
+                jobs.append(_BatchJob(
+                    fname=getattr(tile, 'fname', '<unknown>'),
+                    initialization_error=str(error),
                 ))
                 continue
 
-            qa_events = getattr(tile, 'qa_events', None)
-            if callable(qa_events):
-                try:
-                    qa_events(show_error_dialog=False)
-                except Exception as error:
-                    logger.exception(
-                        'Event QA failed for dataset %s',
-                        getattr(tile, 'fname', '<unknown>'),
-                    )
-                    batch_results.append(self._batch_result_for_tile(
-                        tile,
-                        note=f'QA ERROR: {error}',
-                    ))
-                    continue
-            batch_results.append(self._batch_result_for_tile(tile))
+            tile._clear_qa_result()
+            jobs.append(_BatchJob(
+                fname=tile.fname,
+                taskname=tile.taskname,
+                trigfile_dir=tile.trigfile_dir,
+                trigfile=tile.ui.ProcFileComboBox.currentText(),
+                qa_file=tile._qa_file,
+            ))
 
-        self._last_batch_results = tuple(copy.deepcopy(batch_results))
+        self._pending_batch_results = [None] * len(jobs)
+        self._begin_operation(len(jobs))
+        task = _EncodeQATask(jobs)
+        task.signals.item_finished.connect(self._batch_item_finished)
+        task.signals.finished.connect(self._batch_finished)
+        self._active_task = task
+        self._thread_pool.start(task)
+
+    def _batch_item_finished(self, index, outcome, _unused):
+        """Apply one worker outcome and capture its immutable result."""
+        tile = self._batch_tiles[index]
+        if outcome.error is not None:
+            result = self._batch_result_for_tile(tile, error=outcome.error)
+        else:
+            if outcome.raw is not None:
+                tile.raw = outcome.raw
+            tile._trigproc_error = not outcome.processed
+            if outcome.raw is not None:
+                tile.set_events_label()
+
+            if not outcome.processed:
+                tile.set_status_label()
+                result = self._batch_result_for_tile(
+                    tile,
+                    error='Trigger processing failed; event QA was not run.',
+                )
+            else:
+                tile._trigproc_error = False
+                if outcome.qa_error is not None:
+                    tile._qa_result = None
+                    qa_name = op.basename(tile._qa_file)
+                    tile._qa_status = f'QA ERROR {qa_name}'
+                    tile.ui.pb_ReviewQAFails.hide()
+                elif outcome.qa_result is not None:
+                    tile._set_qa_result(outcome.qa_result)
+                tile.set_status_label()
+                result = self._batch_result_for_tile(tile)
+
+        self._pending_batch_results[index] = result
+        self._advance_progress()
+
+    def _batch_finished(self):
+        self._last_batch_results = tuple(
+            copy.deepcopy(self._pending_batch_results)
+        )
         self.ui.pb_ReviewResults.setVisible(bool(self._last_batch_results))
-        return self._last_batch_results
+        self._finish_operation()
 
     def _invalidate_batch_results(self):
         """Clear the snapshot whenever the loaded tile collection changes."""
@@ -840,7 +1146,7 @@ class GUI_MainWindow(QtWidgets.QMainWindow):
 class InputDatasetTile(QtWidgets.QWidget):
     close_clicked = pyqtSignal(object)
     
-    def __init__(self, parent=None, fname=None):
+    def __init__(self, parent=None, fname=None, prepared=None):
         super().__init__(parent)
         
         # Create instance of the UI class and set it up
@@ -871,7 +1177,13 @@ class InputDatasetTile(QtWidgets.QWidget):
             date = 'NA'
             run = 'NA'
             
-        self.load_meg()
+        if prepared is None:
+            self.load_meg()
+        else:
+            self.fname = prepared.fname
+            self.raw = prepared.raw
+            self.head_movement = prepared.head_movement
+            self.early_termination = prepared.early_termination
         self.subjid = subjid
         self.taskname = taskname
         self.date = date
@@ -908,7 +1220,8 @@ class InputDatasetTile(QtWidgets.QWidget):
         self.ui.pb_FFT.clicked.connect(self.plot_fft)
         
         ## Compute status info
-        self._compute_movement()
+        if prepared is None:
+            self._compute_movement()
         
         ## Info 
         self.set_events_label()
@@ -922,54 +1235,13 @@ class InputDatasetTile(QtWidgets.QWidget):
         
     def load_meg(self):
         ''' Added as a method, so reloading data (updating annotation) can be done easily'''
-        self.raw = mne.io.read_raw_ctf(self.fname, preload=False, 
-                                  system_clock='ignore', clean_names=True)
+        self.raw = _load_meg_file(self.fname)
     
     def _compute_movement(self):
-        if shutil.which('calcHeadPos') == None:
-            self.head_movement = 'NoCTFCode'
-            return
-        _has_hz = op.exists(op.join(self.fname, 'hz.ds'))
-        _has_hz2 = op.exists(op.join(self.fname, 'hz2.ds'))
-        if _has_hz and _has_hz2:
-            try:
-                dframe = get_localizer_dframe(self.fname)
-                move_dict = compute_movement(dframe)
-                self.head_movement = move_dict['Max']
-            except:
-                self.head_movement = 'Mvt - Hz Read Error'
-                return
-            if isinstance(self.head_movement, Number):
-                try:
-                    _write_movement_file(
-                        self.fname,
-                        dframe,
-                        self.head_movement,
-                    )
-                except Exception:
-                    logger.warning(
-                        'Could not write movement assessment for %s',
-                        self.fname,
-                        exc_info=True,
-                    )
-        elif not _has_hz:
-            self.head_movement = 'No hz.ds'
-        elif not _has_hz2:
-            self.head_movement = 'No hz2.ds'
+        self.head_movement = _compute_dataset_movement(self.fname)
     
     def _check_trailing_zeros(self):
-        tmp_ = self.raw.copy().pick('meg')
-        max_time_ = tmp_.times[-1]
-        if max_time_ < 10:
-            return None
-        tmp_.crop(max_time_ - 10, None) #Pull just the last 10 seconds
-        tmp_.load_data()
-        test_vals = np.ones(tmp_._data.shape) * tmp_._data
-        if (test_vals).sum() == 0.0:
-            self.early_termination = True
-        else:
-            self.early_termination = False
-        del tmp_
+        self.early_termination = _detect_early_termination(self.raw)
         
         
     def set_status_label(self):
@@ -991,7 +1263,8 @@ class InputDatasetTile(QtWidgets.QWidget):
         status_parts.append(_mvt_text)
         
         # Check early termination
-        self._check_trailing_zeros()
+        if not hasattr(self, 'early_termination'):
+            self._check_trailing_zeros()
         if self.early_termination:
             status_parts.append('Early Termination Detected')
         
@@ -1230,6 +1503,12 @@ class InputDatasetTile(QtWidgets.QWidget):
                 )
             return None
 
+        self._set_qa_result(result)
+        self.set_status_label()
+        return result
+
+    def _set_qa_result(self, result):
+        """Apply a successful QA result on the GUI thread."""
         self._qa_result = result
         summary = result['summary']
         outcome = result['overall'].upper()
@@ -1239,8 +1518,6 @@ class InputDatasetTile(QtWidgets.QWidget):
             f'S={summary["skipped"]})'
         )
         self.ui.pb_ReviewQAFails.setVisible(summary['fail'] > 0)
-        self.set_status_label()
-        return result
 
     def show_qa_failures(self):
         """Show all conditions from the most recent failed QA run."""
@@ -1271,8 +1548,6 @@ class InputDatasetTile(QtWidgets.QWidget):
         dialog.exec()
     
     def trigprocess(self):
-        import subprocess
-        import sys
         self._clear_qa_result()
         current_trigfile = self.ui.ProcFileComboBox.currentText()
         if current_trigfile.strip() == '':
@@ -1280,19 +1555,14 @@ class InputDatasetTile(QtWidgets.QWidget):
         if (current_trigfile == None) or (current_trigfile == ""):
             self.set_status_label()
             return False
-        if current_trigfile.endswith('.py'):
-            _python_path = sys.executable
-            cmd = f'{_python_path} {self.trigfile_dir}/{current_trigfile} {self.fname}'
-        else:  #All non python files require executable permissions
-            print('This file does not end with .py - It is required to have executable permissions')
-            print(f'If an error occurs, this can be accomplished on the commandline with:  chmod +x {self.trigfile_dir}/{current_trigfile}')
-            cmd = f'{self.trigfile_dir}/{current_trigfile} {self.fname}'
-        _subproc = subprocess.run(cmd.split())  #Add errror processing
-        if _subproc.returncode !=0:
-            self._trigproc_error = True
-        else:
-            self._trigproc_error = False
-        self.load_meg() #Reload to get the newly created annotations
+        processed, raw = _run_trigger_processing(
+            self.fname,
+            self.trigfile_dir,
+            current_trigfile,
+        )
+        self._trigproc_error = not processed
+        if raw is not None:
+            self.raw = raw
         self.set_events_label()
         self.set_status_label() 
         return not self._trigproc_error

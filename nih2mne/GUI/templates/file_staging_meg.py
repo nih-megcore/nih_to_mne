@@ -107,7 +107,7 @@ class Ui_MainWindow(object):
 
     def retranslateUi(self, MainWindow):
         _translate = QtCore.QCoreApplication.translate
-        MainWindow.setWindowTitle(_translate("MainWindow", "MainWindow"))
+        MainWindow.setWindowTitle(_translate("MainWindow", "MEG Dataset GUI"))
         self.FileDrop.setTitle(_translate("MainWindow", "Drag/Drop Files"))
         self.pb_CheckData.setToolTip(_translate("MainWindow", "Run trigger processing and refresh QA status for all loaded datasets"))
         self.pb_CheckData.setText(_translate("MainWindow", "Encode+QA All"))

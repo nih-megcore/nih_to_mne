@@ -4,6 +4,8 @@ import importlib
 import os
 import logging
 import sys
+import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -137,6 +139,18 @@ def _make_dataset_tile(tmp_path, monkeypatch, qapp, trig_files):
     return dataset_gui.InputDatasetTile(
         fname='/data/SUBJ_hariri_20260101_001.ds'
     )
+
+
+def _wait_for(qapp, predicate, timeout=3):
+    """Process Qt events until an asynchronous GUI condition is true."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        qapp.processEvents()
+        if predicate():
+            return
+        time.sleep(0.01)
+    qapp.processEvents()
+    assert predicate()
 
 
 def _movement_dframe():
@@ -1436,74 +1450,69 @@ def test_dataset_tile_disables_qa_without_compatible_file(
         tile.close()
 
 
-def test_encode_and_qa_all_processes_tiles_in_order_and_skips_errors(
-        qapp, caplog):
+def test_encode_and_qa_all_runs_in_background_and_continues_errors(
+        tmp_path, monkeypatch, qapp):
+    tile = _make_dataset_tile(
+        tmp_path,
+        monkeypatch,
+        qapp,
+        ('hariri_v2.py', 'hariri_v2.qa'),
+    )
     parent = dataset_gui.GUI_MainWindow()
-    calls = []
+    parent._add_tile(tile)
+    parent._add_tile(dataset_gui.ErrorDatasetTile(
+        fname='/data/broken.ds',
+        error_type=RuntimeError,
+        error_code='could not read dataset',
+    ))
+    release_worker = threading.Event()
+    worker_threads = []
+    main_thread = threading.get_ident()
+    qa_result = {
+        'task': 'hariri',
+        'qa_file': '/qa/hariri_v2.qa',
+        'overall': 'pass',
+        'summary': {'pass': 1, 'fail': 0, 'skipped': 0},
+        'checks': [],
+    }
 
-    def add_tile(name, processor=None, qa_processor=None):
-        tile = dataset_gui.QtWidgets.QWidget()
-        tile.fname = name
-        if processor is not None:
-            tile.trigprocess = processor
-        if qa_processor is not None:
-            tile.qa_events = qa_processor
-        item = dataset_gui.QtWidgets.QListWidgetItem()
-        parent.ui.scrollAreaWidgetContents.addItem(item)
-        parent.ui.scrollAreaWidgetContents.setItemWidget(item, tile)
+    def run_job(job):
+        worker_threads.append(threading.get_ident())
+        release_worker.wait(3)
+        if job.initialization_error is not None:
+            return dataset_gui._BatchOutcome(error=job.initialization_error)
+        return dataset_gui._BatchOutcome(
+            raw=SimpleNamespace(annotations=[]),
+            processed=True,
+            qa_result=qa_result,
+        )
 
-    add_tile(
-        'first.ds',
-        lambda: calls.append('first'),
-        lambda **_kwargs: calls.append('first-qa'),
-    )
-    add_tile('error.ds')
-
-    def fail_processing():
-        calls.append('failed')
-        raise RuntimeError('trigger processing failed')
-
-    add_tile(
-        'failed.ds',
-        fail_processing,
-        lambda **_kwargs: calls.append('failed-qa'),
-    )
-    add_tile(
-        'rejected.ds',
-        lambda: calls.append('rejected') or False,
-        lambda **_kwargs: calls.append('rejected-qa'),
-    )
-    add_tile(
-        'last.ds',
-        lambda: calls.append('last'),
-        lambda **_kwargs: calls.append('last-qa'),
-    )
+    monkeypatch.setattr(dataset_gui, '_run_batch_job', run_job)
 
     try:
-        with caplog.at_level(logging.ERROR, logger=dataset_gui.logger.name):
-            parent.ui.pb_CheckData.click()
+        parent.ui.pb_CheckData.click()
 
+        assert parent._busy
+        assert parent.windowTitle() == 'MEG Dataset GUI (0% complete)'
+        assert not parent.ui.centralwidget.isEnabled()
         assert parent.ui.pb_CheckData.text() == 'Encode+QA All'
-        assert parent.ui.pb_CheckData.toolTip() == (
-            'Run trigger processing and refresh QA status for all loaded '
-            'datasets'
-        )
-        assert parent.ui.verticalLayout_2.indexOf(
-            parent.ui.pb_CheckData
-        ) + 1 == parent.ui.verticalLayout_2.indexOf(
-            parent.ui.pb_ReviewResults
-        )
-        assert parent.ui.pb_ReviewResults.text() == 'Review Results'
-        assert calls == [
-            'first', 'first-qa', 'failed', 'rejected', 'last', 'last-qa'
-        ]
-        assert 'Encode+QA failed for dataset failed.ds' in caplog.text
+        release_worker.set()
+        _wait_for(qapp, lambda: not parent._busy)
+
+        assert worker_threads
+        assert all(thread != main_thread for thread in worker_threads)
+        assert parent.windowTitle() == 'MEG Dataset GUI'
+        assert parent.ui.centralwidget.isEnabled()
         assert not parent.ui.pb_ReviewResults.isHidden()
-        assert len(parent._last_batch_results) == 5
         assert [block['kind'] for block in parent._last_batch_results] == [
-            'events', 'error', 'error', 'error', 'events'
+            'qa', 'error'
         ]
+        assert parent._last_batch_results[1]['error'] == (
+            'could not read dataset'
+        )
     finally:
+        release_worker.set()
+        parent._thread_pool.waitForDone()
         parent.close()
 
 
@@ -1516,6 +1525,84 @@ def test_encode_and_qa_all_accepts_empty_tile_list(qapp):
         assert parent.ui.scrollAreaWidgetContents.count() == 0
         assert parent.ui.pb_ReviewResults.isHidden()
     finally:
+        parent.close()
+
+
+def test_main_window_title_reports_integer_percent_complete(qapp):
+    parent = dataset_gui.GUI_MainWindow()
+
+    try:
+        assert parent.windowTitle() == 'MEG Dataset GUI'
+        parent._begin_operation(10)
+        parent._advance_progress()
+        parent._advance_progress()
+        parent._advance_progress()
+        assert parent.windowTitle() == 'MEG Dataset GUI (30% complete)'
+        parent._restore_idle_state()
+        assert parent.windowTitle() == 'MEG Dataset GUI'
+    finally:
+        parent.close()
+
+
+def test_dropped_datasets_load_in_background_with_title_progress(
+        tmp_path, monkeypatch, qapp):
+    config_path = tmp_path / 'defaults.yml'
+    _write_defaults(config_path, '/config/bids')
+    monkeypatch.setenv('HOME', str(tmp_path))
+    config = dataset_gui._initialize_config(config_path)
+    trig_dir = tmp_path / 'megcore' / 'trigproc'
+    trig_dir.mkdir(parents=True, exist_ok=True)
+    config.TRIG_FILE_LOC = str(trig_dir)
+
+    second_dataset = threading.Event()
+    worker_threads = []
+    main_thread = threading.get_ident()
+
+    def prepare(fname):
+        worker_threads.append(threading.get_ident())
+        if fname.endswith('broken.ds'):
+            second_dataset.wait(3)
+            raise RuntimeError('broken dataset')
+        return dataset_gui._PreparedDataset(
+            fname=fname,
+            raw=SimpleNamespace(times=[0, 10], annotations=[]),
+            head_movement=0.1,
+            early_termination=False,
+        )
+
+    monkeypatch.setattr(dataset_gui, '_prepare_dataset', prepare)
+    parent = dataset_gui.GUI_MainWindow()
+    parent.meg_files = [
+        '/data/SUBJ_hariri_20260101_001.ds',
+        '/data/broken.ds',
+    ]
+
+    try:
+        parent.populate_file_tiles()
+        assert parent.windowTitle() == 'MEG Dataset GUI (0% complete)'
+        assert not parent.ui.centralwidget.isEnabled()
+
+        _wait_for(
+            qapp,
+            lambda: parent.windowTitle() == 'MEG Dataset GUI (50% complete)',
+        )
+        assert parent.ui.scrollAreaWidgetContents.count() == 1
+        second_dataset.set()
+        _wait_for(qapp, lambda: not parent._busy)
+
+        assert all(thread != main_thread for thread in worker_threads)
+        assert parent.windowTitle() == 'MEG Dataset GUI'
+        assert parent.ui.centralwidget.isEnabled()
+        assert parent.ui.FileDrop.acceptDrops()
+        assert parent.ui.scrollAreaWidgetContents.count() == 2
+        second_item = parent.ui.scrollAreaWidgetContents.item(1)
+        assert isinstance(
+            parent.ui.scrollAreaWidgetContents.itemWidget(second_item),
+            dataset_gui.ErrorDatasetTile,
+        )
+    finally:
+        second_dataset.set()
+        parent._thread_pool.waitForDone()
         parent.close()
 
 
@@ -1534,8 +1621,6 @@ def test_batch_review_popup_is_read_only_snapshot(monkeypatch, qapp):
     ])
     tile._qa_result = None
     tile._qa_status = 'No QA File'
-    tile.trigprocess = lambda: True
-    tile.qa_events = lambda **_kwargs: None
     item = dataset_gui.QtWidgets.QListWidgetItem()
     parent.ui.scrollAreaWidgetContents.addItem(item)
     parent.ui.scrollAreaWidgetContents.setItemWidget(item, tile)
@@ -1548,7 +1633,10 @@ def test_batch_review_popup_is_read_only_snapshot(monkeypatch, qapp):
     monkeypatch.setattr(dataset_gui.QtWidgets.QDialog, 'exec', capture_dialog)
 
     try:
-        parent.encode_and_qa_all()
+        parent._last_batch_results = (
+            parent._batch_result_for_tile(tile),
+        )
+        parent.ui.pb_ReviewResults.show()
         tile.raw.annotations.append({'description': 'late_change'})
         tile.head_movement = 9.9
         parent.show_batch_results()
