@@ -29,6 +29,7 @@ from nih2mne.GUI.qt_compat import QtCore, QtGui, QtWidgets
 
 pyqtSignal = QtCore.pyqtSignal
 import argparse
+from html import escape
 import importlib
 import logging
 from numbers import Number
@@ -70,6 +71,48 @@ _TILE_STATUS_COLORS = {
     'yellow': '#f1c40f',
     'red': '#e74c3c',
 }
+
+_QT_RICH_TEXT = getattr(
+    getattr(QtCore.Qt, 'TextFormat', QtCore.Qt),
+    'RichText',
+)
+_QT_ALIGN_CENTER = getattr(
+    getattr(QtCore.Qt, 'AlignmentFlag', QtCore.Qt),
+    'AlignCenter',
+)
+_QT_TRANSPARENT_FOR_MOUSE = getattr(
+    getattr(QtCore.Qt, 'WidgetAttribute', QtCore.Qt),
+    'WA_TransparentForMouseEvents',
+)
+
+
+def _red_barred_html(text):
+    """Return escaped text enclosed by solid red bars one ``a`` wide."""
+    red = _TILE_STATUS_COLORS['red']
+    bar = f'<span style="color: {red}; background-color: {red};">a</span>'
+    return f'{bar} {escape(str(text))} {bar}'
+
+
+def _set_red_barred_button_text(button, text):
+    """Display rich text inside a native button without intercepting clicks."""
+    original_width = button.sizeHint().width()
+    button.setText('')
+    button.setAccessibleName(text)
+
+    layout = QtWidgets.QHBoxLayout(button)
+    layout.setContentsMargins(6, 0, 6, 0)
+    label = QtWidgets.QLabel(button)
+    label.setObjectName('review_qa_fails_rich_text')
+    label.setTextFormat(_QT_RICH_TEXT)
+    label.setAlignment(_QT_ALIGN_CENTER)
+    label.setAttribute(_QT_TRANSPARENT_FOR_MOUSE)
+    label.setStyleSheet('background: transparent;')
+    label.setText(_red_barred_html(text))
+    layout.addWidget(label)
+
+    bar_width = button.fontMetrics().horizontalAdvance('aa')
+    button.setMinimumWidth(original_width + bar_width)
+    return label
 
 
 def _set_tile_status_bar(status_bar, status, reason):
@@ -853,6 +896,10 @@ class InputDatasetTile(QtWidgets.QWidget):
         self.ui.pb_TrigProcess.clicked.connect(self.trigprocess)
         self.ui.pb_QAEvts.clicked.connect(lambda: self.qa_events())
         self.ui.pb_ReviewQAFails.clicked.connect(self.show_qa_failures)
+        self._review_qa_fails_label = _set_red_barred_button_text(
+            self.ui.pb_ReviewQAFails,
+            'Review QAFails',
+        )
         self.ui.pb_ReviewQAFails.hide()
         
         ## Plotting
@@ -930,39 +977,62 @@ class InputDatasetTile(QtWidgets.QWidget):
         Set information on the status bar
         # check for default head transform
         '''
-        status_text = ''
+        status_parts = []
         if glob.glob(op.join(self.fname, 'MarkerFile.mrk')).__len__()==0:
-            status_text+='No MrkFile! : '
+            status_parts.append('No MrkFile!')
         
         # Add movement info    
         if isinstance(self.head_movement, Number):
             _mvt_text = f'MVT={self.head_movement:.2f}cm'
+            if self.head_movement >= _MOVEMENT_PASS_THRESHOLD_CM:
+                _mvt_text = _red_barred_html(_mvt_text)
         else:
-            _mvt_text = self.head_movement
-        status_text+=_mvt_text + ': '
+            _mvt_text = escape(str(self.head_movement))
+        status_parts.append(_mvt_text)
         
         # Check early termination
         self._check_trailing_zeros()
         if self.early_termination:
-            _term_text = f'Early Termination Detected: '
-        else:
-            _term_text = ''
-        status_text+=_term_text
+            status_parts.append('Early Termination Detected')
         
         # Check trigproc errors
         _trigproc_text=''
         if not self._trigproc_script_present:
-            _trigproc_text = 'NoTrigProc Script: '
+            _trigproc_text = 'NoTrigProc Script'
         else:
             if self._trigproc_error not in [None, False, '']:
-                _trigproc_text = 'Trigproc Error (check terminal): ' # Eventually pipe in error text
-        status_text += _trigproc_text
+                _trigproc_text = _red_barred_html(
+                    'Trigproc Error (check terminal)'
+                )  # Eventually pipe in error text
+        if _trigproc_text:
+            status_parts.append(_trigproc_text)
 
         if self._qa_status:
-            status_text += self._qa_status + ': '
+            status_parts.append(self._qa_status_html())
         
+        status_text = ' : '.join(status_parts)
+        if status_text:
+            status_text += ' : '
+        self.ui.lbl_Status.setTextFormat(_QT_RICH_TEXT)
         self.ui.lbl_Status.setText(f'STATUS: {status_text}')
         self._refresh_status_bar()
+
+    def _qa_status_html(self):
+        """Format QA status, emphasizing failures with red brackets."""
+        if (
+            self._qa_result is not None
+            and str(self._qa_result.get('overall', '')).lower() == 'fail'
+        ):
+            summary = self._qa_result['summary']
+            qa_file = op.basename(self._qa_result['qa_file'])
+            failure = (
+                f'FAIL (P={summary["pass"]} F={summary["fail"]} '
+                f'S={summary["skipped"]})'
+            )
+            return f'QA {escape(qa_file)}: {_red_barred_html(failure)}'
+        if self._qa_status.startswith('QA ERROR'):
+            return _red_barred_html(self._qa_status)
+        return escape(self._qa_status)
 
     def _tile_status(self):
         """Return the aggregate color and explanation for this dataset."""
@@ -975,6 +1045,11 @@ class InputDatasetTile(QtWidgets.QWidget):
             and str(self._qa_result.get('overall', '')).lower() == 'fail'
         ):
             return 'red', 'event QA failed.'
+        if (
+            isinstance(self.head_movement, Number)
+            and self.head_movement >= _MOVEMENT_PASS_THRESHOLD_CM
+        ):
+            return 'red', 'movement is 0.5 cm or greater.'
 
         proc_file = self.ui.ProcFileComboBox.currentText().strip()
         marker_present = (Path(self.fname) / 'MarkerFile.mrk').is_file()

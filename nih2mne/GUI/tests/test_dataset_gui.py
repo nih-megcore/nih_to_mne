@@ -1168,6 +1168,13 @@ def test_dataset_tile_status_bar_is_leftmost_and_defaults_yellow(
             tile.ui.statusBar.styleSheet()
         )
         assert 'MarkerFile.mrk is missing' in tile.ui.statusBar.toolTip()
+
+        tile.head_movement = 0.5
+        tile._refresh_status_bar()
+        assert dataset_gui._TILE_STATUS_COLORS['red'] in (
+            tile.ui.statusBar.styleSheet()
+        )
+        assert '0.5 cm or greater' in tile.ui.statusBar.toolTip()
     finally:
         tile.close()
 
@@ -1213,11 +1220,14 @@ def test_dataset_tile_status_bar_uses_aggregate_processing_state(
         assert tile.ui.statusBar.toolTip().startswith('Green:')
 
         tile.head_movement = 0.5
-        tile._refresh_status_bar()
-        assert dataset_gui._TILE_STATUS_COLORS['yellow'] in (
+        tile.set_status_label()
+        assert dataset_gui._TILE_STATUS_COLORS['red'] in (
             tile.ui.statusBar.styleSheet()
         )
         assert '0.5 cm or greater' in tile.ui.statusBar.toolTip()
+        assert dataset_gui._red_barred_html('MVT=0.50cm') in (
+            tile.ui.lbl_Status.text()
+        )
 
         tile._qa_result = {'overall': 'fail'}
         tile._refresh_status_bar()
@@ -1236,11 +1246,14 @@ def test_dataset_tile_status_bar_uses_aggregate_processing_state(
 
         tile._qa_status = ''
         tile._trigproc_error = True
-        tile._refresh_status_bar()
+        tile.set_status_label()
         assert dataset_gui._TILE_STATUS_COLORS['red'] in (
             tile.ui.statusBar.styleSheet()
         )
         assert 'trigger processing failed' in tile.ui.statusBar.toolTip()
+        assert dataset_gui._red_barred_html(
+            'Trigproc Error (check terminal)'
+        ) in tile.ui.lbl_Status.text()
     finally:
         tile.close()
 
@@ -1261,6 +1274,25 @@ def test_error_dataset_tile_has_leftmost_red_status_bar(qapp):
         assert 'could not be initialized' in tile.ui.statusBar.toolTip()
     finally:
         tile.close()
+
+
+def test_red_barred_button_text_preserves_button_clicks(qapp):
+    button = dataset_gui.QtWidgets.QPushButton('Review QAFails')
+    clicks = []
+    button.clicked.connect(lambda: clicks.append(True))
+
+    label = dataset_gui._set_red_barred_button_text(
+        button,
+        'Review QAFails',
+    )
+    button.click()
+
+    assert clicks == [True]
+    assert button.text() == ''
+    assert button.accessibleName() == 'Review QAFails'
+    assert label.text() == dataset_gui._red_barred_html(
+        'Review QAFails'
+    )
 
 
 def test_dataset_tile_qa_status_and_review_popup(
@@ -1291,10 +1323,16 @@ def test_dataset_tile_qa_status_and_review_popup(
 
     try:
         assert tile.qa_events() == result
-        assert 'QA hariri_v2.qa: FAIL (P=1 F=1 S=0)' in (
+        assert (
+            'QA hariri_v2.qa: '
+            + dataset_gui._red_barred_html('FAIL (P=1 F=1 S=0)')
+        ) in (
             tile.ui.lbl_Status.text()
         )
         assert not tile.ui.pb_ReviewQAFails.isHidden()
+        assert tile._review_qa_fails_label.text() == (
+            dataset_gui._red_barred_html('Review QAFails')
+        )
 
         dialogs = []
 
@@ -1370,7 +1408,9 @@ def test_dataset_tile_reports_qa_errors_without_review_button(
         tile.ui.pb_ReviewQAFails.show()
 
         assert tile.qa_events(show_error_dialog=False) is None
-        assert 'QA ERROR hariri_v2.qa' in tile.ui.lbl_Status.text()
+        assert dataset_gui._red_barred_html(
+            'QA ERROR hariri_v2.qa'
+        ) in tile.ui.lbl_Status.text()
         assert tile.ui.pb_ReviewQAFails.isHidden()
     finally:
         tile.close()
