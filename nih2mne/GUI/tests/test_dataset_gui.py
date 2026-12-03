@@ -295,13 +295,19 @@ def test_compute_movement_failure_does_not_write_file(tmp_path, monkeypatch):
     assert not (dataset_path / 'movement.txt').exists()
 
 
-def test_parser_accepts_config_option():
+def test_parser_accepts_config_option(tmp_path):
+    trigproc = tmp_path / 'trigproc'
+    dataset_folder = tmp_path / 'datasets'
+    trigproc.mkdir()
+    dataset_folder.mkdir()
     args = dataset_gui._get_parser().parse_args(
         [
             '-config', 'custom.yml',
             '-bids_root', '/data/bids',
             '-log', '/tmp/bids.log',
             '-rundict', 'RUNDICT: {}',
+            '-trigproc', str(trigproc),
+            '-open_folder', str(dataset_folder),
         ]
     )
 
@@ -309,6 +315,96 @@ def test_parser_accepts_config_option():
     assert args.bids_root == '/data/bids'
     assert args.log == '/tmp/bids.log'
     assert args.rundict == 'RUNDICT: {}'
+    assert args.trigproc == str(trigproc.resolve())
+    assert args.open_folder == str(dataset_folder.resolve())
+
+
+def test_parser_disables_startup_folder_by_default():
+    args = dataset_gui._get_parser().parse_args([])
+
+    assert args.trigproc is None
+    assert args.open_folder is False
+
+
+def test_parser_rejects_missing_command_line_directories(tmp_path):
+    parser = dataset_gui._get_parser()
+
+    with pytest.raises(SystemExit):
+        parser.parse_args(['-trigproc', str(tmp_path / 'missing')])
+    with pytest.raises(SystemExit):
+        parser.parse_args(['-open_folder', str(tmp_path / 'missing')])
+
+
+def test_open_folder_help_warns_about_large_dataset_folders():
+    help_text = dataset_gui._get_parser().format_help()
+    normalized_help = ' '.join(help_text.split())
+
+    assert '-open_folder PATH' in help_text
+    assert 'Use this option with caution' in normalized_help
+
+
+def test_find_dataset_entries_is_immediate_case_insensitive_and_sorted(
+        tmp_path):
+    (tmp_path / 'zeta.ds').mkdir()
+    (tmp_path / 'Alpha.DS').write_text('', encoding='utf-8')
+    (tmp_path / 'ignore.txt').write_text('', encoding='utf-8')
+    nested = tmp_path / 'nested'
+    nested.mkdir()
+    (nested / 'hidden.ds').mkdir()
+
+    entries = dataset_gui._find_dataset_entries(tmp_path)
+
+    assert entries == (
+        str(tmp_path / 'Alpha.DS'),
+        str(tmp_path / 'zeta.ds'),
+    )
+
+
+def test_startup_folder_confirmation_is_required_only_over_ten(
+        monkeypatch):
+    confirmations = []
+    monkeypatch.setattr(
+        dataset_gui,
+        '_confirm_large_dataset_load',
+        lambda parent, folder, count: confirmations.append(
+            (parent, folder, count)
+        ) or False,
+    )
+
+    assert dataset_gui._approve_startup_dataset_load(
+        'window', '/data', 10
+    )
+    assert confirmations == []
+    assert not dataset_gui._approve_startup_dataset_load(
+        'window', '/data', 11
+    )
+    assert confirmations == [('window', '/data', 11)]
+
+
+def test_trigger_directory_override_controls_tile_file_matching(
+        tmp_path, qapp):
+    trigproc = tmp_path / 'custom-trigproc'
+    trigproc.mkdir()
+    (trigproc / 'hariri_v3.py').write_text('', encoding='utf-8')
+    (trigproc / 'hariri_v3.qa').write_text('', encoding='utf-8')
+    prepared = dataset_gui._PreparedDataset(
+        fname='/data/SUBJ_hariri_20260101_001.ds',
+        raw=SimpleNamespace(times=[0, 10], annotations=[]),
+        head_movement=0.1,
+        early_termination=False,
+    )
+
+    tile = dataset_gui.InputDatasetTile(
+        fname=prepared.fname,
+        prepared=prepared,
+        trigfile_dir=str(trigproc),
+    )
+    try:
+        assert tile.trigfile_dir == str(trigproc)
+        assert tile.ui.ProcFileComboBox.currentText() == 'hariri_v3.py'
+        assert tile._qa_file == str(trigproc / 'hariri_v3.qa')
+    finally:
+        tile.close()
 
 
 def test_cli_config_takes_precedence_over_environment(tmp_path, monkeypatch):

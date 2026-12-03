@@ -520,6 +520,64 @@ def _batch_review_text(blocks):
     return f'ENCODE+QA RESULTS\n\n{body}'
 
 
+def _existing_directory(value):
+    """Resolve a command-line directory or report an argparse error."""
+    path = Path(value).expanduser().resolve()
+    if not path.is_dir():
+        raise argparse.ArgumentTypeError(
+            f'directory does not exist or is not a directory: {value}'
+        )
+    return str(path)
+
+
+def _find_dataset_entries(folder):
+    """Return sorted, immediate ``.ds`` children of *folder*."""
+    entries = [
+        entry
+        for entry in Path(folder).iterdir()
+        if entry.name.lower().endswith('.ds')
+        and (entry.is_dir() or entry.is_file())
+    ]
+    return tuple(
+        str(entry) for entry in sorted(
+            entries,
+            key=lambda entry: (entry.name.lower(), entry.name),
+        )
+    )
+
+
+def _confirm_large_dataset_load(parent, folder, dataset_count):
+    """Ask before loading an unusually large startup dataset collection."""
+    button_enum = getattr(
+        QtWidgets.QMessageBox,
+        'StandardButton',
+        QtWidgets.QMessageBox,
+    )
+    yes_button = button_enum.Yes
+    no_button = button_enum.No
+    response = QtWidgets.QMessageBox.question(
+        parent,
+        'Load Many MEG Datasets?',
+        (
+            f'{dataset_count} .ds datasets were found directly inside:\n'
+            f'{folder}\n\n'
+            'Loading many datasets may take substantial time and memory. '
+            'Do you want to continue?'
+        ),
+        yes_button | no_button,
+        no_button,
+    )
+    return response == yes_button
+
+
+def _approve_startup_dataset_load(parent, folder, dataset_count):
+    """Allow small collections and confirm collections over ten datasets."""
+    return (
+        dataset_count <= 10
+        or _confirm_large_dataset_load(parent, folder, dataset_count)
+    )
+
+
 def _get_parser():
     parser = argparse.ArgumentParser(
         description='Open the NIH MEG dataset staging GUI.'
@@ -551,6 +609,27 @@ def _get_parser():
         help=(
             'Restore the BIDS Creator from a RUNDICT log line or its JSON '
             'payload. Quote the value for the shell.'
+        ),
+    )
+    parser.add_argument(
+        '-trigproc',
+        metavar='PATH',
+        type=_existing_directory,
+        help=(
+            'Folder containing task-matching trigger encoding and QA files. '
+            'This overrides the configured trigproc folder for this GUI '
+            'session only.'
+        ),
+    )
+    parser.add_argument(
+        '-open_folder',
+        metavar='PATH',
+        type=_existing_directory,
+        default=False,
+        help=(
+            'Populate tiles at startup from .ds files/folders directly '
+            'inside PATH (default: disabled). Use this option with caution '
+            'for large folders containing many .ds datasets.'
         ),
     )
     return parser
@@ -755,12 +834,14 @@ def _configure_logging(config, command_log=None, input_func=None):
 class GUI_MainWindow(QtWidgets.QMainWindow):
     bids_import_finished = pyqtSignal()
 
-    def __init__(self, log_path=None, bids_root=None, parent=None):
+    def __init__(self, log_path=None, bids_root=None, trigfile_dir=None,
+                 parent=None):
         super().__init__(parent)
         self.ui = Ui_MainWindow()
         self.ui.setupUi(self)
         self.setWindowTitle(_WINDOW_TITLE)
         self.log_path = log_path
+        self.trigfile_dir = trigfile_dir
         self.bids_root = (
             str(Path(bids_root).expanduser().resolve())
             if bids_root is not None else None
@@ -804,6 +885,16 @@ class GUI_MainWindow(QtWidgets.QMainWindow):
         self.meg_files = [url.toLocalFile() for url in event.mimeData().urls()]
         print(f"Dropped: {', '.join(self.meg_files)}")
         self.populate_file_tiles()
+
+    def load_dataset_paths(self, filenames):
+        """Start loading an explicit collection of dataset paths."""
+        if self._busy:
+            return False
+        self.meg_files = [str(filename) for filename in filenames]
+        if not self.meg_files:
+            return False
+        self.populate_file_tiles()
+        return True
         
     def populate_file_tiles(self):
         """Prepare and add the most recently dropped files asynchronously."""
@@ -822,7 +913,11 @@ class GUI_MainWindow(QtWidgets.QMainWindow):
         fname = self.meg_files[index]
         if error is None:
             try:
-                tile = InputDatasetTile(fname=fname, prepared=prepared)
+                tile = InputDatasetTile(
+                    fname=fname,
+                    prepared=prepared,
+                    trigfile_dir=self.trigfile_dir,
+                )
             except BaseException as exc:
                 logger.exception('Could not create dataset tile for %s', fname)
                 tile = ErrorDatasetTile(
@@ -1146,12 +1241,14 @@ class GUI_MainWindow(QtWidgets.QMainWindow):
 class InputDatasetTile(QtWidgets.QWidget):
     close_clicked = pyqtSignal(object)
     
-    def __init__(self, parent=None, fname=None, prepared=None):
+    def __init__(self, parent=None, fname=None, prepared=None,
+                 trigfile_dir=None):
         super().__init__(parent)
         
         # Create instance of the UI class and set it up
         self.ui = Ui_InputDatasetTile()
         self.ui.setupUi(self)
+        self.trigfile_dir = trigfile_dir
         
         # Determine filename info
         if fname.endswith('/'): fname=fname[:-1] #Remove trailing slash - has caused problems on Mac
@@ -1421,12 +1518,15 @@ class InputDatasetTile(QtWidgets.QWidget):
         del tmp_, psd_
     
     def fill_procfile_list(self):
-        from nih2mne.config import TRIG_FILE_LOC
-
-        if op.isdir(TRIG_FILE_LOC):
-            self.trigfile_dir = TRIG_FILE_LOC
+        if self.trigfile_dir is None:
+            from nih2mne.config import TRIG_FILE_LOC
+            candidate_dir = TRIG_FILE_LOC
         else:
-            self.trigfile_dir = None
+            candidate_dir = self.trigfile_dir
+
+        self.trigfile_dir = (
+            candidate_dir if op.isdir(candidate_dir) else None
+        )
 
         task_trig_files = _task_procfiles(
             self.trigfile_dir,
@@ -1683,6 +1783,16 @@ def main(argv=None):
         parser.error(f'Could not initialize logging: {error}')
     logger.info('Starting meg_dataset_gui; logging to %s', log_path)
 
+    startup_datasets = ()
+    if args.open_folder:
+        try:
+            startup_datasets = _find_dataset_entries(args.open_folder)
+        except OSError as error:
+            parser.error(
+                f'Could not inspect dataset folder {args.open_folder}: '
+                f'{error}'
+            )
+
     run_dict = None
     if args.rundict is not None:
         from nih2mne.GUI.templates.bids_creator_gui_control_functions import \
@@ -1699,8 +1809,19 @@ def main(argv=None):
     icon_img = op.join(op.dirname(__file__), 'templates', 'opposum_squid_icon.png')
     if op.exists(icon_img): app.setWindowIcon(QtGui.QIcon(icon_img))
     
-    MainWindow = GUI_MainWindow(log_path=log_path)
+    MainWindow = GUI_MainWindow(
+        log_path=log_path,
+        trigfile_dir=args.trigproc,
+    )
     MainWindow.show()
+    if startup_datasets:
+        proceed = _approve_startup_dataset_load(
+            MainWindow,
+            args.open_folder,
+            len(startup_datasets),
+        )
+        if proceed:
+            MainWindow.load_dataset_paths(startup_datasets)
     if run_dict is not None:
         MainWindow.restore_bids_creator(run_dict)
     sys.exit(app.exec())
