@@ -323,7 +323,9 @@ def _run_trigger_processing(fname, trigfile_dir, trigfile):
             f'commandline with:  chmod +x {trigfile_path}'
         )
         cmd = [trigfile_path, fname]
-    completed = subprocess.run(cmd)
+    env = os.environ.copy()
+    env['NIH2MNE_TRIGPROC_DIR'] = str(Path(trigfile_dir).resolve())
+    completed = subprocess.run(cmd, env=env)
     raw = _load_meg_file(fname)
     return completed.returncode == 0, raw
 

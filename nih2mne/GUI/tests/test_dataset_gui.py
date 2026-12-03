@@ -332,6 +332,30 @@ def test_parser_disables_startup_folder_by_default():
     assert args.open_folder is False
 
 
+@pytest.mark.parametrize('trigfile', ['MID_v2.py', 'MID_v2.sh'])
+def test_trigger_processing_passes_trigproc_to_child(
+        tmp_path, monkeypatch, trigfile):
+    trigproc = tmp_path / 'custom-trigproc'
+    trigproc.mkdir()
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append((cmd, kwargs))
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(dataset_gui.subprocess, 'run', fake_run)
+    monkeypatch.setattr(dataset_gui, '_load_meg_file', lambda _fname: 'raw')
+    monkeypatch.delenv('NIH2MNE_TRIGPROC_DIR', raising=False)
+
+    assert dataset_gui._run_trigger_processing(
+        'recording.ds', str(trigproc), trigfile
+    ) == (True, 'raw')
+    cmd, kwargs = calls[0]
+    assert cmd[-2:] == [str(trigproc / trigfile), 'recording.ds']
+    assert kwargs['env']['NIH2MNE_TRIGPROC_DIR'] == str(trigproc)
+    assert 'NIH2MNE_TRIGPROC_DIR' not in os.environ
+
+
 def test_parser_rejects_missing_command_line_directories(tmp_path):
     parser = dataset_gui._get_parser()
 

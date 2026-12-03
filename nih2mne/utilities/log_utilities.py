@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 from difflib import SequenceMatcher
 from glob import glob
 from pathlib import Path
+import os
 import re
 import warnings
 
@@ -13,6 +14,7 @@ import yaml
 
 
 _IDENTIFIER = re.compile(r"[A-Za-z0-9_-]+\Z")
+TRIGPROC_DIR_ENV = "NIH2MNE_TRIGPROC_DIR"
 
 
 def _identifier(value, label):
@@ -34,12 +36,19 @@ def logfind(task: str, subject: str) -> str:
 
     ``subject`` is the MEG subject hash substituted for ``{subject_hash}`` in
     each pattern. Each source has ``directories`` and ``patterns`` lists and an
-    optional ``recursive`` boolean. Missing, invalid, and ambiguous searches
-    raise an exception instead of selecting an arbitrary file.
+    optional ``recursive`` boolean. The GUI's ``-trigproc`` directory is used
+    when passed through ``NIH2MNE_TRIGPROC_DIR``; otherwise the configuration
+    is read from ``~/megcore/trigproc``. Missing, invalid, and ambiguous
+    searches raise an exception instead of selecting an arbitrary file.
     """
     task = _identifier(task, "task")
     subject = _identifier(subject, "subject")
-    config_path = Path.home() / "megcore" / "trigproc" / f"{task}_logfind.yml"
+    trigproc_dir = os.environ.get(TRIGPROC_DIR_ENV)
+    config_dir = (
+        Path(trigproc_dir).expanduser()
+        if trigproc_dir else Path.home() / "megcore" / "trigproc"
+    )
+    config_path = config_dir / f"{task}_logfind.yml"
     try:
         with config_path.open(encoding="utf-8") as stream:
             config = yaml.safe_load(stream)

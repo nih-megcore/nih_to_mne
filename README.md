@@ -37,6 +37,8 @@ logfile = log_utilities.logfind(task="MID", subject="ADHCVYAX")
 string when exactly one file matches. It raises an error for a missing or
 invalid configuration, zero matches, or multiple distinct matches. Set
 `recursive: true` to search below each configured directory at any depth.
+When `meg_dataset_gui.py` is launched with `-trigproc`, its processing scripts
+use that directory for the task's `_logfind.yml` file.
 
 ## Install:
 Set up MNE environment (conda can be substituted for mamba below if it doesn't work):<br>

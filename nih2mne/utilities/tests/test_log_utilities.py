@@ -9,6 +9,7 @@ from nih2mne.utilities import log_utilities
 
 def _config(tmp_path, monkeypatch, sources):
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("NIH2MNE_TRIGPROC_DIR", raising=False)
     config_dir = tmp_path / "megcore" / "trigproc"
     config_dir.mkdir(parents=True)
     config_path = config_dir / "MID_logfind.yml"
@@ -34,6 +35,25 @@ def test_find_one_logfile_and_ignore_duplicate_source_matches(tmp_path, monkeypa
     _config(tmp_path, monkeypatch, [source, source])
 
     assert log_utilities.logfind(task="MID", subject="ADHCVYAX") == str(logfile)
+
+
+def test_logfind_uses_gui_trigproc_directory(tmp_path, monkeypatch):
+    default_dir = tmp_path / "megcore" / "trigproc"
+    default_dir.mkdir(parents=True)
+    custom_dir = tmp_path / "custom-trigproc"
+    custom_dir.mkdir()
+    root = tmp_path / "logs"
+    subject_dir = root / "ADHCVYAX"
+    subject_dir.mkdir(parents=True)
+    logfile = subject_dir / "ADHCVYAX_MID_001.csv"
+    logfile.touch()
+    (custom_dir / "MID_logfind.yml").write_text(
+        yaml.safe_dump({"log_sources": [_source(root)]})
+    )
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("NIH2MNE_TRIGPROC_DIR", str(custom_dir))
+
+    assert log_utilities.logfind("MID", "ADHCVYAX") == str(logfile)
 
 
 def test_recursive_search_and_multiple_patterns(tmp_path, monkeypatch):
