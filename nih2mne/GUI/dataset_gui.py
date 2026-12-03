@@ -72,7 +72,10 @@ _TILE_STATUS_COLORS = {
     'green': '#2ecc71',
     'yellow': '#f1c40f',
     'red': '#e74c3c',
+    'neutral': '#ffffff',
 }
+
+_NO_QA_STATUS = 'Task in noqa.qa file (ignoring QA)'
 
 _QT_RICH_TEXT = getattr(
     getattr(QtCore.Qt, 'TextFormat', QtCore.Qt),
@@ -109,6 +112,7 @@ class _BatchJob:
     trigfile_dir: str | None = None
     trigfile: str | None = None
     qa_file: str | None = None
+    ignore_encode_qa: bool = False
     initialization_error: str | None = None
 
 
@@ -120,6 +124,7 @@ class _BatchOutcome:
     processed: bool | None = None
     qa_result: object = None
     qa_error: str | None = None
+    ignored: bool = False
     error: str | None = None
 
 
@@ -327,6 +332,8 @@ def _run_batch_job(job):
     """Execute one widget-free Encode+QA job."""
     if job.initialization_error is not None:
         return _BatchOutcome(error=job.initialization_error)
+    if job.ignore_encode_qa:
+        return _BatchOutcome(ignored=True)
     try:
         processed, raw = _run_trigger_processing(
             job.fname,
@@ -387,6 +394,29 @@ def _task_procfiles(directory, task):
         and op.isfile(op.join(directory, filename))
     ]
     return sorted(filenames, key=_procfile_sort_key, reverse=True)
+
+
+def _read_noqa_tasks(directory):
+    """Return case-folded task names exempted from automatic Encode+QA."""
+    if not directory or not op.isdir(directory):
+        return frozenset()
+    noqa_path = Path(directory) / 'noqa.qa'
+    try:
+        contents = noqa_path.read_text(encoding='utf-8')
+    except FileNotFoundError:
+        return frozenset()
+    except OSError:
+        logger.warning(
+            'Could not read QA exemption file %s',
+            noqa_path,
+            exc_info=True,
+        )
+        return frozenset()
+    return frozenset(
+        line.strip().casefold()
+        for line in contents.splitlines()
+        if line.strip()
+    )
 
 
 def _display_qa_value(value):
@@ -1026,6 +1056,7 @@ class GUI_MainWindow(QtWidgets.QMainWindow):
                 trigfile_dir=tile.trigfile_dir,
                 trigfile=tile.ui.ProcFileComboBox.currentText(),
                 qa_file=tile._qa_file,
+                ignore_encode_qa=tile._ignore_encode_qa,
             ))
 
         self._pending_batch_results = [None] * len(jobs)
@@ -1041,6 +1072,13 @@ class GUI_MainWindow(QtWidgets.QMainWindow):
         tile = self._batch_tiles[index]
         if outcome.error is not None:
             result = self._batch_result_for_tile(tile, error=outcome.error)
+        elif outcome.ignored:
+            tile._trigproc_error = False
+            tile.set_status_label()
+            result = self._batch_result_for_tile(
+                tile,
+                note=_NO_QA_STATUS,
+            )
         else:
             if outcome.raw is not None:
                 tile.raw = outcome.raw
@@ -1290,6 +1328,7 @@ class InputDatasetTile(QtWidgets.QWidget):
         self._qa_file = None
         self._qa_result = None
         self._qa_status = ''
+        self._ignore_encode_qa = False
         self._tile_initialized = False
         
         self.ui.ReadoutFilename.setText(f'File: {base_fname}')
@@ -1364,6 +1403,9 @@ class InputDatasetTile(QtWidgets.QWidget):
             self._check_trailing_zeros()
         if self.early_termination:
             status_parts.append('Early Termination Detected')
+
+        if self._ignore_encode_qa:
+            status_parts.append(_NO_QA_STATUS)
         
         # Check trigproc errors
         _trigproc_text=''
@@ -1406,6 +1448,14 @@ class InputDatasetTile(QtWidgets.QWidget):
 
     def _tile_status(self):
         """Return the aggregate color and explanation for this dataset."""
+        if self._ignore_encode_qa:
+            if (
+                isinstance(self.head_movement, Number)
+                and self.head_movement >= _MOVEMENT_PASS_THRESHOLD_CM
+            ):
+                return 'red', 'movement is 0.5 cm or greater.'
+            return 'neutral', _NO_QA_STATUS
+
         if self._trigproc_error not in (None, False, ''):
             return 'red', 'trigger processing failed.'
         if self._qa_status.startswith('QA ERROR'):
@@ -1526,6 +1576,9 @@ class InputDatasetTile(QtWidgets.QWidget):
 
         self.trigfile_dir = (
             candidate_dir if op.isdir(candidate_dir) else None
+        )
+        self._ignore_encode_qa = (
+            self.taskname.casefold() in _read_noqa_tasks(self.trigfile_dir)
         )
 
         task_trig_files = _task_procfiles(

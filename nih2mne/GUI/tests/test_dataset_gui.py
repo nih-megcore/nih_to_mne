@@ -107,7 +107,8 @@ def _load_bids_creator(
     return importlib.import_module(BIDS_CREATOR_MODULE)
 
 
-def _make_dataset_tile(tmp_path, monkeypatch, qapp, trig_files):
+def _make_dataset_tile(
+        tmp_path, monkeypatch, qapp, trig_files, noqa_tasks=()):
     config_path = tmp_path / 'defaults.yml'
     _write_defaults(config_path, '/config/bids')
     monkeypatch.setenv('HOME', str(tmp_path))
@@ -117,6 +118,11 @@ def _make_dataset_tile(tmp_path, monkeypatch, qapp, trig_files):
     config.TRIG_FILE_LOC = str(trig_dir)
     for filename in trig_files:
         (trig_dir / filename).write_text('marker == 1\n', encoding='utf-8')
+    if noqa_tasks:
+        (trig_dir / 'noqa.qa').write_text(
+            '\n'.join(noqa_tasks) + '\n',
+            encoding='utf-8',
+        )
 
     def load_meg(tile):
         tile.raw = SimpleNamespace(times=[0, 10], annotations=[])
@@ -387,6 +393,7 @@ def test_trigger_directory_override_controls_tile_file_matching(
     trigproc.mkdir()
     (trigproc / 'hariri_v3.py').write_text('', encoding='utf-8')
     (trigproc / 'hariri_v3.qa').write_text('', encoding='utf-8')
+    (trigproc / 'noqa.qa').write_text('HaRiRi\n', encoding='utf-8')
     prepared = dataset_gui._PreparedDataset(
         fname='/data/SUBJ_hariri_20260101_001.ds',
         raw=SimpleNamespace(times=[0, 10], annotations=[]),
@@ -403,6 +410,7 @@ def test_trigger_directory_override_controls_tile_file_matching(
         assert tile.trigfile_dir == str(trigproc)
         assert tile.ui.ProcFileComboBox.currentText() == 'hariri_v3.py'
         assert tile._qa_file == str(trigproc / 'hariri_v3.qa')
+        assert tile._ignore_encode_qa
     finally:
         tile.close()
 
@@ -1113,6 +1121,35 @@ def test_procfile_helpers_filter_qa_and_sort_versions(tmp_path):
     ]
 
 
+def test_read_noqa_tasks_normalizes_case_and_whitespace(tmp_path):
+    (tmp_path / 'noqa.qa').write_text(
+        ' EmptyRoom \n\nrestEC\nRESTeo\n movie \n',
+        encoding='utf-8',
+    )
+
+    assert dataset_gui._read_noqa_tasks(tmp_path) == frozenset({
+        'emptyroom', 'restec', 'resteo', 'movie',
+    })
+    assert dataset_gui._read_noqa_tasks(tmp_path / 'missing') == frozenset()
+
+
+def test_read_noqa_tasks_logs_and_falls_back_when_unreadable(
+        tmp_path, monkeypatch, caplog):
+    (tmp_path / 'noqa.qa').touch()
+    original_read_text = Path.read_text
+
+    def fail_noqa_read(path, *args, **kwargs):
+        if path.name == 'noqa.qa':
+            raise OSError('read failed')
+        return original_read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, 'read_text', fail_noqa_read)
+
+    with caplog.at_level(logging.WARNING):
+        assert dataset_gui._read_noqa_tasks(tmp_path) == frozenset()
+    assert 'Could not read QA exemption file' in caplog.text
+
+
 def test_qa_review_text_is_aligned_and_failures_first():
     result = {
         'task': 'hariri',
@@ -1303,6 +1340,52 @@ def test_dataset_tile_status_bar_is_yellow_without_trigger_file(
             tile.ui.statusBar.styleSheet()
         )
         assert 'no trigger-processing file' in tile.ui.statusBar.toolTip()
+    finally:
+        tile.close()
+
+
+def test_noqa_task_is_neutral_but_keeps_manual_files_available(
+        tmp_path, monkeypatch, qapp):
+    tile = _make_dataset_tile(
+        tmp_path,
+        monkeypatch,
+        qapp,
+        ('hariri_v2.py', 'hariri_v2.qa'),
+        noqa_tasks=('HaRiRi',),
+    )
+
+    try:
+        assert tile._ignore_encode_qa
+        assert tile.ui.ProcFileComboBox.currentText() == 'hariri_v2.py'
+        assert tile._qa_file.endswith('hariri_v2.qa')
+        assert tile.ui.pb_QAEvts.isEnabled()
+        assert dataset_gui._NO_QA_STATUS in tile.ui.lbl_Status.text()
+        assert dataset_gui._TILE_STATUS_COLORS['neutral'] in (
+            tile.ui.statusBar.styleSheet()
+        )
+        assert tile.ui.statusBar.toolTip() == (
+            f'Neutral: {dataset_gui._NO_QA_STATUS}'
+        )
+
+        tile._trigproc_error = True
+        tile._qa_status = 'QA ERROR hariri_v2.qa'
+        tile.head_movement = 'Mvt - Hz Read Error'
+        tile.set_status_label()
+        assert dataset_gui._TILE_STATUS_COLORS['neutral'] in (
+            tile.ui.statusBar.styleSheet()
+        )
+        assert dataset_gui._red_barred_html(
+            'Trigproc Error (check terminal)'
+        ) in tile.ui.lbl_Status.text()
+
+        tile.head_movement = 0.5
+        tile.set_status_label()
+        assert dataset_gui._TILE_STATUS_COLORS['red'] in (
+            tile.ui.statusBar.styleSheet()
+        )
+        assert 'movement is 0.5 cm or greater' in (
+            tile.ui.statusBar.toolTip()
+        )
     finally:
         tile.close()
 
@@ -1608,6 +1691,47 @@ def test_encode_and_qa_all_runs_in_background_and_continues_errors(
         )
     finally:
         release_worker.set()
+        parent._thread_pool.waitForDone()
+        parent.close()
+
+
+def test_encode_and_qa_all_skips_noqa_tasks(
+        tmp_path, monkeypatch, qapp):
+    tile = _make_dataset_tile(
+        tmp_path,
+        monkeypatch,
+        qapp,
+        ('hariri_v2.py', 'hariri_v2.qa'),
+        noqa_tasks=('HARIRI',),
+    )
+    tile.raw = SimpleNamespace(times=[0, 10], annotations=[])
+    parent = dataset_gui.GUI_MainWindow()
+    parent._add_tile(tile)
+    calls = []
+    monkeypatch.setattr(
+        dataset_gui,
+        '_run_trigger_processing',
+        lambda *_args, **_kwargs: calls.append('trigger'),
+    )
+    monkeypatch.setattr(
+        dataset_gui,
+        'run_qa_file',
+        lambda *_args, **_kwargs: calls.append('qa'),
+    )
+
+    try:
+        parent.ui.pb_CheckData.click()
+        _wait_for(qapp, lambda: not parent._busy)
+
+        assert calls == []
+        assert len(parent._last_batch_results) == 1
+        result = parent._last_batch_results[0]
+        assert result['kind'] == 'events'
+        assert result['note'] == dataset_gui._NO_QA_STATUS
+        assert dataset_gui._TILE_STATUS_COLORS['neutral'] in (
+            tile.ui.statusBar.styleSheet()
+        )
+    finally:
         parent._thread_pool.waitForDone()
         parent.close()
 
