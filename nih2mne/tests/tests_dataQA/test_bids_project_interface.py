@@ -3,9 +3,12 @@
 
 import json
 import os.path as op
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 from types import SimpleNamespace
 
 import dill
+import mne
 import numpy as np
 import pytest
 import yaml
@@ -243,6 +246,135 @@ def test_reinitialize_megqa_files_rescans_bids_tree(tmp_path):
         'sub-01_task-noise_meg.ds',
         'sub-01_task-rest_meg.ds',
     ]
+
+
+@pytest.mark.parametrize('extension', ['.ds', '.fif'])
+def test_megqa_bads_round_trip_and_clear(tmp_path, monkeypatch, extension):
+    meg_dir = tmp_path / 'sub-01' / 'meg'
+    meg_dir.mkdir(parents=True)
+    first = meg_dir / f'sub-01_task-rest_run-01_meg{extension}'
+    second = meg_dir / 'sub-01_task-rest_run-02_meg.ds'
+    second.mkdir()
+    raw = mne.io.RawArray(np.zeros((3, 500)),
+                          mne.create_info(['MZC01', 'MZC02', 'MZC03'], 100, 'mag'),
+                          first_samp=1000, verbose=False)
+    raw.info['bads'] = ['MZC01', 'MZC03']
+    raw.set_annotations(mne.Annotations(
+        [0.5, 1.0, 4.0], [0.1, 0.2, 0], ['stim', 'bad_legacy', 'BAD boundary']))
+    if extension == '.fif':
+        raw.save(first, verbose=False)
+    else:
+        first.mkdir()
+        (first / 'BadChannels').write_text('MZC01\nMZC03\n')
+        (first / 'bad.segments').write_text('0\t1.0\t1.2\n')
+        monkeypatch.setattr(mne.io, 'read_raw_ctf', lambda *args, **kwargs: raw.copy())
+        monkeypatch.setattr(type(raw), 'compensation_grade', property(lambda self: 3))
+
+    subject = subject_bids_info('01', bids_root=tmp_path)
+    dataset = next(item for item in subject.meg_list if item.rel_path == str(first))
+    yaml_path = tmp_path / 'derivatives' / 'megQA' / 'sub-01.yml'
+    data = yaml.safe_load(yaml_path.read_text())
+    entries = {entry['rel_path']: entry for entry in data['meg_list']}
+    entries[str(first)]['rel_path'] = str(first.relative_to(tmp_path))
+    entries[str(first)]['BADS']['JUMPS'] = {'CHANS': {}}
+    entries[str(second)]['BADS']['channels'] = ['MZC01']
+    yaml_path.write_text(yaml.safe_dump(data))
+
+    dataset.load()
+    source = dataset.raw
+    edited = source.copy().pick(['MZC01', 'MZC02'])
+    edited.set_annotations(mne.Annotations(
+        [0.5, 1.25, 2.0, 3.0, 3.25, 3.5], [0.1, 0.25, 0.5, 0.1, 0.1, 0.1],
+        ['stim', 'BAD_jump', 'bAd_motion', 'BAD_', 'bad_  ', 'BAD motion']))
+    subject.save_meg_bads(dataset.rel_path, edited, ['MZC02'], source)
+
+    data = yaml.safe_load(yaml_path.read_text())
+    entries = {entry['rel_path']: entry['BADS'] for entry in data['meg_list']}
+    assert entries[str(first.relative_to(tmp_path))] == {
+        'JUMPS': {'CHANS': {}},
+        'channels': ['MZC02', 'MZC03'],
+        'segments': [
+            {'onset': 1.25, 'duration': 0.25, 'description': 'BAD_jump'},
+            {'onset': 2.0, 'duration': 0.5, 'description': 'bAd_motion'},
+        ],
+    }
+    assert entries[str(second)]['channels'] == ['MZC01']
+
+    entries[str(first.relative_to(tmp_path))]['segments'].extend(
+        {'onset': 3, 'duration': 0.25, 'description': label}
+        for label in ['BAD_', 'BAD_  ', 'BAD motion', 'BAD boundary', None]
+    )
+    yaml_path.write_text(yaml.safe_dump(data))
+    reloaded = load_megqa_file('01', tmp_path)
+    dataset = next(item for item in reloaded.meg_list if item.rel_path == str(first))
+    dataset.load()
+    assert dataset.raw.info['bads'] == ['MZC02', 'MZC03']
+    assert list(dataset.raw.annotations.description) == [
+        'stim', 'BAD_jump', 'bAd_motion', 'BAD boundary']
+    assert np.allclose(dataset.raw.annotations.onset - dataset.raw.first_time,
+                       [0.5, 1.25, 2.0, 4.0])
+    assert len(dataset.raw.get_data(reject_by_annotation='omit')[0]) == 425
+
+    cleared = dataset.raw.copy().set_annotations(None)
+    reloaded.save_meg_bads(dataset.rel_path, cleared, [], dataset.raw)
+    reinitialize_megqa_files(tmp_path)
+    dataset.load()
+    assert dataset.raw.info['bads'] == []
+    assert list(dataset.raw.annotations.description) == ['stim', 'BAD boundary']
+    if extension == '.ds':
+        assert (first / 'BadChannels').read_text() == 'MZC01\nMZC03\n'
+        assert (first / 'bad.segments').read_text() == '0\t1.0\t1.2\n'
+
+
+def test_megqa_stale_subject_save_preserves_latest_edits_and_clears(tmp_path):
+    meg_dir = tmp_path / 'sub-01' / 'meg'
+    meg_dir.mkdir(parents=True)
+    (meg_dir / 'sub-01_task-rest_meg.ds').mkdir()
+    reviewer = subject_bids_info('01', bids_root=tmp_path)
+    stale = load_megqa_file('01', tmp_path)
+    dataset, = reviewer.meg_list
+    raw = mne.io.RawArray(np.zeros((1, 200)), mne.create_info(['MZC01'], 100),
+                          verbose=False)
+    edited = raw.copy().set_annotations(mne.Annotations([0.5], [0.1], ['Bad_motion']))
+    reviewer.save_meg_bads(dataset.rel_path, edited, ['MZC01'], raw)
+
+    stale.review_note = 'reviewed'
+    stale.save(overwrite=True, preserve_meg_bads=True)
+    saved = load_megqa_file('01', tmp_path)
+    assert saved.review_note == 'reviewed'
+    assert saved.meg_list[0].BADS['channels'] == ['MZC01']
+    assert saved.meg_list[0].BADS['segments'][0]['description'] == 'Bad_motion'
+
+    reviewer.save_meg_bads(dataset.rel_path, raw.copy(), [], raw)
+    stale.save(overwrite=True, preserve_meg_bads=True)
+    refreshed = reinitialize_megqa_files(tmp_path)['sub-01']
+    assert refreshed.meg_list[0].BADS == {'channels': [], 'segments': []}
+
+
+def test_concurrent_write_bads_preserves_both_runs(tmp_path):
+    meg_dir = tmp_path / 'sub-01' / 'meg'
+    meg_dir.mkdir(parents=True)
+    for run in ['01', '02']:
+        (meg_dir / f'sub-01_task-rest_run-{run}_meg.ds').mkdir()
+    subject_bids_info('01', bids_root=tmp_path)
+    reviewers = [load_megqa_file('01', tmp_path) for _ in range(2)]
+    start = Barrier(2, timeout=5)
+
+    def save_run(index):
+        subject = reviewers[index]
+        dataset = sorted(subject.meg_list, key=lambda item: item.rel_path)[index]
+        channel = f'MZC0{index + 1}'
+        raw = mne.io.RawArray(np.zeros((1, 200)), mne.create_info([channel], 100),
+                              verbose=False)
+        start.wait()
+        subject.save_meg_bads(dataset.rel_path, raw.copy(), [channel], raw)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(save_run, range(2)))
+
+    saved = load_megqa_file('01', tmp_path)
+    datasets = sorted(saved.meg_list, key=lambda item: item.rel_path)
+    assert [dataset.BADS['channels'] for dataset in datasets] == [['MZC01'], ['MZC02']]
 
 
 def test_yaml_round_trip_preserves_editable_and_extension_fields(tmp_path):

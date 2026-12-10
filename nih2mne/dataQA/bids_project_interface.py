@@ -16,8 +16,12 @@ subject_bids_info  - Factory method to load saved or generate from new
 subject_tile                         
 """
 import os,os.path as op
+import fcntl
 import glob
 import subprocess
+import tempfile
+from contextlib import contextmanager
+from pathlib import Path
 import mne
 import numpy as np
 import dill
@@ -39,7 +43,63 @@ _YAML_TRANSIENT_ATTRIBUTES = {
     'meg_emptyroom',
     'psd',
     'raw',
+    '_orig_bads',
 }
+
+_MANUAL_BAD_FIELDS = ('channels', 'segments')
+
+
+def _is_bad_segment(description):
+    return (isinstance(description, str)
+            and description[:4].lower() == 'bad_'
+            and bool(description[4:].strip()))
+
+
+def _read_megqa_yaml(fname):
+    with open(fname, encoding='utf-8') as stream:
+        return yaml.load(stream, Loader=_YAML_SAFE_LOADER)
+
+
+def _megqa_entries(data, bids_root):
+    """Index YAML records by dataset path, including in moved projects."""
+    stored_root = op.expanduser(data.get('bids_root') or bids_root)
+    return {
+        _subject_bids_info._replace_bids_root(
+            op.abspath(op.join(stored_root, entry['rel_path'])),
+            stored_root, bids_root): entry
+        for entry in data.get('meg_list', [])
+    }
+
+
+@contextmanager
+def _lock_megqa_yaml(fname):
+    """Serialize read-modify-write transactions across subject panels."""
+    # Use the same lock for a shared YAML and any symlink pointing to it.
+    fname = Path(fname).resolve()
+    fname.parent.mkdir(parents=True, exist_ok=True)
+    # Keep a stable lock inode while the YAML itself is atomically replaced.
+    with fname.with_name(f'.{fname.name}.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield fname
+
+
+def _copy_manual_bads(destination, source):
+    for key in _MANUAL_BAD_FIELDS:
+        if key in source:
+            destination[key] = source[key]
+        else:
+            destination.pop(key, None)
+
+
+def _write_megqa_yaml(fname, data):
+    """Replace the YAML only after the entire document has been written."""
+    with tempfile.TemporaryDirectory(dir=fname.parent) as temp_dir:
+        temp_path = Path(temp_dir) / fname.name
+        with temp_path.open('w', encoding='utf-8') as stream:
+            yaml.safe_dump(data, stream, sort_keys=False, default_flow_style=False)
+        if fname.exists():
+            temp_path.chmod(fname.stat().st_mode & 0o777)
+        temp_path.replace(fname)
 
 
 def _resolve_linked_bids_path(path):
@@ -186,7 +246,7 @@ def run_sbatch(cmd=None, mem=None, threads=None, time="02:00:00",
 class qa_megraw_object:
     '''Current minimal template - add more later'''
     def __init__(self, fname, run_qa=False):
-        self.rel_path = fname
+        self.rel_path = os.fspath(fname)
         self.fname = op.basename(fname)
         self._get_task()
         self._is_emptyroom()
@@ -242,23 +302,60 @@ class qa_megraw_object:
             self.is_emptyroom = False
     
     def load(self, load_val=False):
-        self.raw = mne.io.read_raw_ctf(self.rel_path, 
-                                       preload=load_val,
-                                       system_clock='ignore',
-                                       clean_names=True, 
-                                       verbose=False)
-        if self.raw.compensation_grade != 3:
-            self.raw.apply_gradient_compensation(3)
+        if self.rel_path.endswith('.fif'):
+            raw = mne.io.read_raw_fif(self.rel_path, preload=load_val, verbose=False)
+        else:
+            raw = mne.io.read_raw_ctf(
+                self.rel_path, preload=load_val, system_clock='ignore',
+                clean_names=True, verbose=False)
+            if raw.compensation_grade != 3:
+                raw.apply_gradient_compensation(3)
+
+        self._apply_saved_bads(raw)
+        self.raw = raw
         
         # Define useable chans
         self._ref_picks = [i for i in self.raw.ch_names if i[0] in ['B', 'G', 'P','Q','R']]
         chan_picks = [i for i in self.raw.ch_names if i[0]=='M']
         self._chan_picks = [i for i in chan_picks if len(i)==5]  #Some datasets have extra odd chans
         self._megall_picks = self._ref_picks+self._chan_picks
-        self._orig_bads = self.raw.info['bads']
-        
-    def _calc_bad_segments(self):
-        'Template for calculation'
+    def _apply_saved_bads(self, raw):
+        path = Path(self.rel_path).absolute()
+        subject = self.fname.split('_', 1)[0]
+        subject_dir = next((p for p in path.parents if p.name == subject), None)
+        bads = getattr(self, 'BADS', {})
+        if subject_dir is not None:
+            bids_root = str(subject_dir.parent)
+            yaml_fname, _ = _megqa_filenames(subject, bids_root)
+            try:
+                data = _read_megqa_yaml(yaml_fname)
+            except FileNotFoundError:
+                pass
+            else:
+                entry = _megqa_entries(data, bids_root).get(op.abspath(path))
+                if entry is not None:
+                    bads = entry.get('BADS', {})
+
+        if 'channels' in bads:
+            raw.info['bads'] = [ch for ch in bads['channels'] if ch in raw.ch_names]
+        if 'segments' in bads:
+            annotations = raw.annotations.copy()
+            annotations.delete([
+                idx for idx, label in enumerate(annotations.description)
+                if _is_bad_segment(label)
+            ])
+            for segment in bads['segments']:
+                if not isinstance(segment, dict) or not _is_bad_segment(segment.get('description')):
+                    continue
+                annotations.append(
+                    segment['onset'] + raw.first_time,
+                    segment['duration'], segment['description'],
+                    ch_names=[segment.get('ch_names', [])])
+            # With no absolute origin, set_annotations expects times relative
+            # to the first sample and adds first_time itself.
+            if annotations.orig_time is None:
+                annotations.onset -= raw.first_time
+            raw.set_annotations(annotations, on_missing='ignore')
     
     
     def _check_jumps(self):
@@ -351,6 +448,12 @@ class meglist_class:
     def __init__(self, subject=None, bids_root=None):
         dsets = glob.glob(f'{op.join(bids_root, subject, "**", "*.ds")}',
                           recursive=True)
+        dsets.extend(
+            path for path in glob.glob(op.join(bids_root, subject, '**', '*_meg.fif'),
+                                       recursive=True)
+            if all(not entity.startswith('split-') or entity == 'split-01'
+                   for entity in op.basename(path).split('_'))
+        )
         tmp = [qa_megraw_object(i) for i in dsets if not self._is_hzfile(i) ]
         self.meg_list = tmp
         self.meg_emptyroom = [i for i in self.meg_list if i.is_emptyroom]
@@ -640,6 +743,8 @@ class _subject_bids_info(qa_mri_class, meglist_class):
         instance.meg_list = [
             qa_megraw_object.from_dict(item) for item in meg_data
         ]
+        for dataset in instance.meg_list:
+            dataset.rel_path = op.abspath(op.join(hydration_root, dataset.rel_path))
         instance.meg_emptyroom = [
             item for item in instance.meg_list if item.is_emptyroom
         ]
@@ -782,8 +887,9 @@ class _subject_bids_info(qa_mri_class, meglist_class):
         mri_path = _resolve_linked_bids_path(self.mri)
         bids_path = mne_bids.get_bids_path_from_fname(meg_path, check=False)
         t1_bids_path = mne_bids.get_bids_path_from_fname(mri_path, check=False)
-        trans = mne_bids.get_head_mri_trans(bids_path, t1_bids_path=t1_bids_path, 
-                                            extra_params=dict(system_clock='ignore'),
+        extra_params = {'system_clock': 'ignore'} if meg_path.endswith('.ds') else {}
+        trans = mne_bids.get_head_mri_trans(bids_path, t1_bids_path=t1_bids_path,
+                                            extra_params=extra_params,
                                             fs_subject=self.subject, fs_subjects_dir=self.subjects_dir)
         fids_path = op.join(self.subjects_dir, self.subject, 'bem',
                             f'{self.subject}-fiducials.fif')
@@ -896,8 +1002,9 @@ class _subject_bids_info(qa_mri_class, meglist_class):
     def __repr__(self):
         return self.info
     
-    def save(self, fname=None, overwrite=False):
-        if not op.exists(self.qa_output_dir): os.makedirs(self.qa_output_dir)
+    def save(self, fname=None, overwrite=False, *, preserve_meg_bads=False):
+        """Save subject state, optionally keeping manual bads from the current YAML."""
+        os.makedirs(self.qa_output_dir, exist_ok=True)
         if fname == None:
             fname = self.qa_default_fname
         
@@ -914,13 +1021,69 @@ class _subject_bids_info(qa_mri_class, meglist_class):
             else:
                 return
             
-        if (fname_exists==False) or (overwrite==True):
-            with open(fname, 'w', encoding='utf-8') as f:
-                yaml.safe_dump(
-                    self.to_dict(), f, sort_keys=False,
-                    default_flow_style=False)
-            if overwrite==True:
-                print(f'Overwrote: {fname}')
+        with _lock_megqa_yaml(fname) as locked_fname:
+            if not overwrite and locked_fname.exists():
+                return
+            data = self.to_dict()
+            saved_bads = {}
+            if preserve_meg_bads and locked_fname.exists():
+                previous = _megqa_entries(_read_megqa_yaml(locked_fname), self.bids_root)
+                for path, entry in _megqa_entries(data, self.bids_root).items():
+                    if path in previous:
+                        bads = entry.setdefault('BADS', {})
+                        _copy_manual_bads(bads, previous[path].get('BADS', {}))
+                        saved_bads[path] = bads
+            _write_megqa_yaml(locked_fname, data)
+
+        for dataset in self.meg_list:
+            if dataset.rel_path in saved_bads:
+                _copy_manual_bads(dataset.BADS, saved_bads[dataset.rel_path])
+        if overwrite:
+            print(f'Overwrote: {fname}')
+
+    @staticmethod
+    def collect_meg_bads(edited_raw, bad_channels, source_raw):
+        """Collect the bad marks that will be stored for a browser edit."""
+        visible_channels = set(edited_raw.ch_names)
+        hidden_bads = [ch for ch in source_raw.info['bads'] if ch not in visible_channels]
+        segments = []
+        for raw in (edited_raw, source_raw):
+            for annotation in raw.annotations:
+                if not _is_bad_segment(annotation['description']):
+                    continue
+                channels = annotation.get('ch_names', ())
+                if raw is source_raw:
+                    channels = [ch for ch in channels if ch not in visible_channels]
+                    if not channels:
+                        continue
+                segment = {
+                    'onset': float(annotation['onset'] - raw.first_time),
+                    'duration': float(annotation['duration']),
+                    'description': str(annotation['description']),
+                }
+                if channels:
+                    segment['ch_names'] = list(channels)
+                segments.append(segment)
+        return {
+            'channels': list(dict.fromkeys([*bad_channels, *hidden_bads])),
+            'segments': segments,
+        }
+
+    def save_meg_bads(self, rel_path, edited_raw, bad_channels, source_raw):
+        """Save browser edits to the YAML entry for the plotted recording."""
+        dataset = next(item for item in self.meg_list if item.rel_path == rel_path)
+        edits = self.collect_meg_bads(edited_raw, bad_channels, source_raw)
+        with _lock_megqa_yaml(self.qa_default_fname) as fname:
+            try:
+                data = _read_megqa_yaml(fname)
+            except FileNotFoundError:
+                data = self.to_dict()
+            entry = _megqa_entries(data, self.bids_root).get(op.abspath(rel_path))
+            if entry is None:
+                raise ValueError(f'No megQA entry for {rel_path}')
+            entry.setdefault('BADS', {}).update(edits)
+            _write_megqa_yaml(fname, data)
+        dataset.BADS.update(edits)
     
         
         
@@ -990,8 +1153,7 @@ def load_megqa_file(subject, bids_root, subjects_dir=None,
 
     if op.exists(yaml_fname):
         try:
-            with open(yaml_fname, 'r', encoding='utf-8') as f:
-                data = yaml.load(f, Loader=_YAML_SAFE_LOADER)
+            data = _read_megqa_yaml(yaml_fname)
             if isinstance(data, dict) and data.get('subject') != subject:
                 raise ValueError(
                     f'YAML subject {data.get("subject")!r} does not match '
@@ -1068,7 +1230,7 @@ def subject_bids_info(subject=None, bids_root=None, subjects_dir=None,
         subjects_dir=subjects_dir,
         deriv_project=deriv_project,
     )
-    bids_info.save(overwrite=True)
+    bids_info.save(overwrite=True, preserve_meg_bads=True)
     return bids_info
 
 
@@ -1077,7 +1239,8 @@ def reinitialize_megqa_files(bids_root, subjects=None, subjects_dir=None,
     """Rebuild megQA subject YAML files from the current BIDS tree.
 
     This discards the stored subject objects and rescans the MEG, MRI, JSON,
-    derivatives, and FreeSurfer paths below ``bids_root``.
+    derivatives, and FreeSurfer paths below ``bids_root``. Manual MEG bads
+    are retained for matching dataset paths.
 
     Parameters
     ----------

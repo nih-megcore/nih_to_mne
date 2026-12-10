@@ -12,7 +12,7 @@ import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from nih2mne.GUI.qt_compat import QtWidgets
+from nih2mne.GUI.qt_compat import QtCore, QtWidgets
 
 QApplication = QtWidgets.QApplication
 
@@ -73,7 +73,6 @@ class FakeMegDataset:
         self.fname = fname
         self.rel_path = rel_path
         self.raw = object()
-        self._orig_bads = ["MEG 002"]
         self.event_counts = FakeEventCounts()
 
     def load(self):
@@ -120,8 +119,8 @@ class FakeBidsInfo:
     def plot_3D_coreg(self, idx):
         self.plot_3d_coreg_calls.append(idx)
 
-    def save(self, overwrite=True):
-        self.saved = overwrite
+    def save(self, overwrite=True, *, preserve_meg_bads=False):
+        self.saved = overwrite and preserve_meg_bads
 
     def mri_selection_override(self, override_mri):
         self.override_calls.append(override_mri)
@@ -952,59 +951,47 @@ def test_project_datproc_default_selection_excludes_success_and_error(qapp):
     assert preserved_selection == {"sub-02"}
 
 
-def test_return_message_box_response_saves_bads_and_segments(qapp, monkeypatch):
-    gui = Subject_GUI(FakeBidsInfo())
-    recorded = {}
+@pytest.mark.parametrize("confirm", [True, False])
+def test_write_bads_uses_plotted_dataset_and_browser_edits(qapp, confirm):
+    bids_info = FakeBidsInfo()
+    bids_info.qa_default_fname = "/tmp/fake_bids/derivatives/megQA/sub-01.yml"
+    gui = Subject_GUI(bids_info)
+    browser = SimpleNamespace(mne=SimpleNamespace(info={"bads": ["MEG 003"]}))
+    bids_info.plot_meg = lambda **kwargs: browser
+    calls = []
+    bids_info.save_meg_bads = lambda *args: calls.append(args)
+    bids_info.collect_meg_bads = lambda *args: {
+        "channels": ["MEG 003", "MEG 004"], "segments": [{"description": "bad_blink"}],
+    }
+    shown = []
 
-    def fake_write_bad_chans_to_raw(fname=None, bad_chs=None):
-        recorded["fname"] = fname
-        recorded["bad_chs"] = bad_chs
+    def respond():
+        msg = qapp.activeModalWidget()
+        if isinstance(msg, QtWidgets.QMessageBox):
+            shown.append((msg.windowTitle(), msg.text(), msg.informativeText(),
+                          msg.detailedText(), msg.standardButton(msg.defaultButton()),
+                          list(calls)))
+            choice = msg.StandardButton.Save if confirm else msg.StandardButton.No
+            msg.button(choice).click()
 
-    def fake_write_bad_segments(fname=None, annotations=None):
-        recorded["segments_fname"] = fname
-        recorded["annotations"] = annotations
+    assert not gui.b_write_bads.isEnabled()
+    gui.plot_meg()
+    gui.b_chooser_meg.setCurrentIndex(1)
+    QtCore.QTimer.singleShot(0, respond)
+    gui.b_write_bads.click()
 
-    monkeypatch.setattr(gui, "write_bad_chans_to_raw", fake_write_bad_chans_to_raw)
-    monkeypatch.setattr(gui, "write_bad_segments", fake_write_bad_segments)
-
-    gui.return_message_box_response(SimpleNamespace(text=lambda: "&Save"))
-
-    assert recorded["fname"] == "/tmp/sub-01/rest.ds"
-    assert set(recorded["bad_chs"]) == {"MEG 001", "MEG 002"}
-    assert recorded["segments_fname"] == "/tmp/sub-01/rest.ds"
-    assert recorded["annotations"] == gui.bids_info.current_meg_dset.annotations
-
-
-def test_write_bad_outputs(tmp_path, qapp):
-    gui = Subject_GUI(FakeBidsInfo())
-    ds_path = tmp_path / "subject.ds"
-    ds_path.mkdir()
-
-    gui.write_bad_chans_to_raw(fname=str(ds_path), bad_chs=["MEG 010", "MEG 011"])
-    gui.write_bad_segments(
-        fname=str(ds_path),
-        annotations=[
-            {"onset": 1.0, "duration": 0.25, "description": "bad_jump"},
-            {"onset": 2.0, "duration": 0.5, "description": "GOOD"},
-            {"onset": 4.0, "duration": 0.75, "description": "BAD_motion"},
-        ],
-    )
-
-    assert (ds_path / "BadChannels").read_text() == "MEG 010\nMEG 011\n"
-    assert (ds_path / "bad.segments").read_text() == (
-        "0\t1.0\t1.25\tbad_jump\n"
-        "0\t4.0\t4.75\tBAD_motion\n"
-    )
-
-
-def test_write_bad_segments_skips_empty_annotations(tmp_path, qapp):
-    gui = Subject_GUI(FakeBidsInfo())
-    ds_path = tmp_path / "subject.ds"
-    ds_path.mkdir()
-
-    gui.write_bad_segments(fname=str(ds_path), annotations=[])
-
-    assert not (ds_path / "bad.segments").exists()
+    first_dataset = bids_info.meg_list[0]
+    [(title, prompt, summary, details, default, pending_saves)] = shown
+    assert title == "WriteBads"
+    assert first_dataset.fname in prompt
+    assert "MEG 003, MEG 004" in summary
+    assert "Bad segments (epochs)\n1" in summary
+    assert details.splitlines() == [first_dataset.rel_path, bids_info.qa_default_fname]
+    assert default == QtWidgets.QMessageBox.StandardButton.No
+    assert not pending_saves
+    expected = (first_dataset.rel_path, bids_info.current_meg_dset,
+                ["MEG 003"], first_dataset.raw)
+    assert calls == ([expected] if confirm else [])
 
 
 def test_project_window_task_filter_and_pagination(qapp):

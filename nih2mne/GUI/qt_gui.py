@@ -53,7 +53,6 @@ from nih2mne.dataQA.qa_config_reader import qa_dataset, read_yml
 import glob
 import time
 QTimer = QtCore.QTimer
-import pandas as pd
 import hashlib
 from pathlib import Path
 import ast
@@ -2482,7 +2481,8 @@ class Subject_GUI(QWidget):
         self.b_plot_montage.addItems(montages.keys())
         meg_display_layout.addWidget(self.b_plot_montage)
         self.b_write_bads = QPushButton('WriteBads')
-        self.b_write_bads.clicked.connect(self.msg_confirm_write_bads)         
+        self.b_write_bads.setEnabled(False)
+        self.b_write_bads.clicked.connect(self.msg_confirm_write_bads)
         meg_display_layout.addWidget(self.b_write_bads)
         main_layout.addLayout(meg_display_layout)
 
@@ -2553,6 +2553,10 @@ class Subject_GUI(QWidget):
                 browser_backend='qt',
                 block=False,
             )
+            dataset = self.bids_info.meg_list[idx]
+            self._plotted_meg = (dataset.rel_path, self.bids_info.current_meg_dset,
+                                 dataset.raw)
+            self.b_write_bads.setEnabled(True)
         except Exception as error:
             QMessageBox.critical(
                 self,
@@ -2566,72 +2570,29 @@ class Subject_GUI(QWidget):
 
         
     def msg_confirm_write_bads(self):
-        # Send a confirmation pushbutton panel signal to write bad channels
-        idx = self.b_chooser_meg.currentIndex()
-        
-        msg = QMessageBox()
-        msg.setText("Warning!: Do you want to write Bad Chans and Bad Epochs to your raw data")
-        _bads = self.bids_info.current_meg_dset.info['bads']
-        annots = self.bids_info.current_meg_dset.annotations
-        _bad_epochs = [i['description'] for i in annots if i['description'].lower().startswith('bad_')]
-        
-        #Bad epochs and channels are written after confirmation response        
-        msg.setDetailedText(f'filename: {self.bids_info.meg_list[idx].fname}\n Bad Chans {_bads}\n Bad Epochs {len(_bad_epochs)}')
+        rel_path, raw, source_raw = self._plotted_meg
+        # MNE copies the browser's bad-channel list back to Raw on close.
+        browser_state = getattr(self.meg_browser, 'mne', None)
+        info = browser_state.info if browser_state is not None else raw.info
+        bad_channels = list(info['bads'])
+        bads = self.bids_info.collect_meg_bads(raw, bad_channels, source_raw)
+
+        msg = QMessageBox(self)
+        msg.setWindowTitle('WriteBads')
+        msg.setText(f'Save bad channels and segments for {op.basename(rel_path)} '
+                    'to the subject’s megQA YAML?')
+        channels = ', '.join(bads['channels']) or 'None'
+        msg.setInformativeText(f'Bad channels\n{channels}\n\n'
+                               f'Bad segments (epochs)\n{len(bads["segments"])}')
+        msg.setDetailedText(f'{rel_path}\n{self.bids_info.qa_default_fname}')
         msg.setStandardButtons(QMessageBox.StandardButton.No | QMessageBox.StandardButton.Save)
         msg.setDefaultButton(QMessageBox.StandardButton.No)
-        msg.buttonClicked.connect(self.return_message_box_response)
-        msg.exec()
-    
-    def return_message_box_response(self, i):
-        idx = self.b_chooser_meg.currentIndex()
-        # assert self.bids_info.meg_list[idx].fname =     #FIX #####################################
-        
-        raw = self.bids_info.meg_list[idx].raw
-        fname = self.bids_info.meg_list[idx].rel_path
-        _bads = self.bids_info.current_meg_dset.info['bads']
-        _annots = self.bids_info.current_meg_dset.annotations
-        
-        #Raw data has all chans, add to the possibly subselected current meg
-        _orig_bads =   self.bids_info.meg_list[idx]._orig_bads
-        _bads = list(set(_bads+_orig_bads))
-                
-        if i.text()=='&No':
-            print(f'NOT saving bads to raw data')
-        elif i.text()=='&Save':
-            print(f'Save bad chans from Data Editor: {_bads}')
-            self.write_bad_chans_to_raw(fname=fname, bad_chs=_bads)
-            self.write_bad_segments(fname=fname, annotations=_annots)
-        else:
-            print(f'No operation performed')
-            
-    def write_bad_chans_to_raw(self, fname=None, bad_chs=None):
-        if fname==None:
-            raise ValueError
-        print(fname)
-        bads_fname = op.join(fname, 'BadChannels')
-        bads_str = ''.join([i+'\n' for i in bad_chs])
-        with open(bads_fname, 'w') as f:
-            f.writelines(bads_str)
-            
-    def write_bad_segments(self, fname=None, annotations=None):
-        if fname==None:
-            raise ValueError
-        
-        # Change the annotations to dataframe, filter for bads, format for CTF and write
-        annots_dframe = pd.DataFrame(annotations)
-        if len(annots_dframe)==0:  #Deal with case with no events
-            return
-        annots_dframe['description_lower']=annots_dframe.description.str.lower()
-        bads_dframe = annots_dframe[annots_dframe.description_lower.str[0:4]=='bad_']
-        bads_dframe['offset'] = bads_dframe.onset + bads_dframe.duration
-        bads_dframe['epoch'] = 0
-        #Format columns correctly
-        bads_dframe = bads_dframe[['epoch','onset', 'offset', 'description']]
-        #Write tsv
-        bads_segment_fname = op.join(fname, 'bad.segments')
-        bads_dframe.to_csv(bads_segment_fname, index=False, header=False, sep='\t')
-        
-        
+        if msg.exec() == QMessageBox.StandardButton.Save:
+            try:
+                self.bids_info.save_meg_bads(rel_path, raw, bad_channels, source_raw)
+            except Exception as error:
+                QMessageBox.critical(self, 'WriteBads Failed', str(error))
+
     def plot_fids(self):
         try:
             self.fids_figure = self.bids_info.plot_mri_fids()
@@ -2692,7 +2653,7 @@ class Subject_GUI(QWidget):
             )
         
     def save(self):
-        self.bids_info.save(overwrite=True)
+        self.bids_info.save(overwrite=True, preserve_meg_bads=True)
     
     def override_mri(self):
         idx = self.b_mri_override_selection.currentIndex()
