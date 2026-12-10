@@ -50,6 +50,7 @@ from nih2mne.utilities.fast_head_surface import (
     make_fast_head_surface,
 )
 from nih2mne.dataQA.qa_config_reader import qa_dataset, read_yml
+from nih2mne.dataQA.analysis_images import build_qa_command, load_qa_script, qa_output_root
 import glob
 import time
 QTimer = QtCore.QTimer
@@ -233,14 +234,8 @@ def submit_datproc_job(processing_file, dataset_fname, mri_fname,
                       logfile_prefix=logfile_prefix)
 
 
-def submit_datproc_swarm(commands, log_root=None, mem=8, threads=2,
-                         time_limit='24:00:00', swarm_executable='swarm'):
-    """Submit one datproc command per Swarm subjob."""
-    if not commands:
-        return None
-    if log_root is None:
-        log_root = os.getcwd()
-
+def _submit_swarm(commands, log_root, mem, threads, time_limit,
+                  swarm_executable, bundle_size=None):
     swarmfile_path = None
     try:
         logdir = Path(log_root) / 'logdir'
@@ -248,28 +243,43 @@ def submit_datproc_swarm(commands, log_root=None, mem=8, threads=2,
         with tempfile.NamedTemporaryFile(
                 mode='w', encoding='utf-8', prefix='datproc_',
                 suffix='.swarm', delete=False) as swarmfile:
-            swarmfile.write('\n'.join(commands) + '\n')
             swarmfile_path = Path(swarmfile.name)
+            swarmfile.write('\n'.join(commands) + '\n')
 
-        submission = subprocess.run(
-            [
-                os.fspath(swarm_executable),
-                '-f', os.fspath(swarmfile_path),
-                '-t', str(threads),
-                '-g', str(mem),
-                '--logdir', os.fspath(logdir),
-                '--time', str(time_limit),
-            ],
+        command = [
+            os.fspath(swarm_executable),
+            '-f', os.fspath(swarmfile_path),
+            '-t', str(threads),
+            '-g', str(mem),
+            '--logdir', os.fspath(logdir),
+            '--time', str(time_limit),
+        ]
+        if bundle_size is not None:
+            command.extend(('--bundle', str(bundle_size), '--no-comment'))
+        return subprocess.run(
+            command,
             capture_output=True,
             text=True,
             encoding='utf-8',
         )
-    except OSError as error:
-        print(f'swarm error: {error}')
-        return None
     finally:
         if swarmfile_path is not None:
             swarmfile_path.unlink(missing_ok=True)
+
+
+def submit_datproc_swarm(commands, log_root=None, mem=8, threads=2,
+                         time_limit='24:00:00', swarm_executable='swarm'):
+    """Submit one datproc command per Swarm subjob."""
+    if not commands:
+        return None
+    try:
+        submission = _submit_swarm(
+            commands, log_root if log_root is not None else os.getcwd(),
+            mem, threads, time_limit, swarm_executable,
+        )
+    except OSError as error:
+        print(f'swarm error: {error}')
+        return None
 
     if submission.returncode == 0:
         print(f'swarm job id: {submission.stdout}')
@@ -1009,6 +1019,212 @@ class ProjectDatprocSubmissionDialog(QtWidgets.QDialog):
                            for subject in failed_jobs)
             summary.extend(self.format_mri_skips(skipped_subjects))
             QMessageBox.warning(self, 'Submission Failed', '\n'.join(summary))
+
+
+def _run_qa_jobs(jobs, qa_root, report):
+    """Submit or run one QA command per selected dataset."""
+    logdir = qa_root / 'logdir'
+    logdir.mkdir(parents=True, exist_ok=True)
+    swarm = shutil.which('swarm')
+    if swarm:
+        commands = [shlex.join(command) for _, command in jobs]
+        if any('\n' in command or '\r' in command for command in commands):
+            raise ValueError('Swarm requires paths without line breaks')
+        submission = _submit_swarm(
+            commands, qa_root, 8, 2, '02:00:00', swarm, bundle_size=5,
+        )
+        if submission.returncode:
+            raise RuntimeError(submission.stderr.strip() or 'Swarm submission failed')
+        report(f'Submitted {len(jobs)} runs in one Swarm job\n{submission.stdout.strip()}')
+        return f'Swarm submitted. Logs in {logdir}'
+
+    sbatch = shutil.which('sbatch')
+    successful = 0
+    for label, command in jobs:
+        try:
+            if sbatch:
+                result = subprocess.run(
+                    [
+                        sbatch, '--parsable', '--job-name=meg-qa', '--mem=8G',
+                        '--cpus-per-task=2', '--time=02:00:00',
+                        f'--output={logdir / "qa-%j.log"}', '--wrap', shlex.join(command),
+                    ],
+                    capture_output=True, text=True, encoding='utf-8',
+                )
+                if result.returncode:
+                    report(f'{label}\n{result.stderr.strip() or "Slurm submission failed"}')
+                else:
+                    job_id = result.stdout.strip().split(';', 1)[0]
+                    report(f'{label}\nSlurm job {job_id}. Log {logdir / f"qa-{job_id}.log"}')
+            else:
+                report(f'Rendering {label}')
+                with tempfile.NamedTemporaryFile(
+                    prefix='qa-local-', suffix='.log', dir=logdir, delete=False,
+                ) as logfile:
+                    result = subprocess.run(command, stdout=logfile, stderr=subprocess.STDOUT)
+                with open(logfile.name, encoding='utf-8', errors='replace') as stream:
+                    summary = [line.rstrip() for line in stream
+                               if line.startswith(('QA RESULT:', 'QA FAILED:'))]
+                if not summary:
+                    summary = [f'Render worker exited with code {result.returncode}']
+                report('\n'.join([label, *summary, f'Log {logfile.name}']))
+            successful += result.returncode == 0
+        except OSError as error:
+            report(f'{label}\n{error}')
+    action = 'submitted to Slurm' if sbatch else 'rendered all four images'
+    return f'{successful}/{len(jobs)} runs {action}. Logs in {logdir}'
+
+
+class _QAJobSignals(QtCore.QObject):
+    progress = QtCore.pyqtSignal(str)
+    finished = QtCore.pyqtSignal(str)
+
+
+class _QAJobTask(QtCore.QRunnable):
+    def __init__(self, jobs, qa_root):
+        super().__init__()
+        self.jobs = jobs
+        self.qa_root = qa_root
+        self.signals = _QAJobSignals()
+
+    def run(self):
+        try:
+            result = _run_qa_jobs(self.jobs, self.qa_root, self.signals.progress.emit)
+        except (OSError, RuntimeError, ValueError) as error:
+            result = f'QA submission failed: {error}'
+        self.signals.finished.emit(result)
+
+
+class AnalysisQADialog(QtWidgets.QDialog):
+    """Choose subjects and render QA for each run of the selected task."""
+
+    def __init__(self, project_window, script):
+        super().__init__(project_window)
+        self.bids_project = project_window.bids_project
+        self.script = Path(script).absolute()
+        spec, self.script_hash = load_qa_script(self.script)
+        self.qa_root = qa_output_root(self.bids_project.bids_root, spec.project).absolute()
+        self.selected_subjects = set()
+        self.job_task = None
+        self.setWindowTitle('Gen QA Imgs')
+        self.resize(650, 380)
+
+        layout = QVBoxLayout(self)
+        for value in (str(self.script), str(self.qa_root)):
+            label = QLabel(value)
+            label.setTextFormat(QtCore.Qt.TextFormat.PlainText)
+            label.setWordWrap(True)
+            layout.addWidget(label)
+
+        options = QHBoxLayout()
+        options.addWidget(QLabel('Task'))
+        self.b_task = QComboBox()
+        self.b_task.addItem('Select a task', None)
+        tasks = project_window.get_available_task_names()
+        script_task = self.script.stem.split('_', 1)[0].casefold()
+        for task in tasks:
+            self.b_task.addItem(task, task)
+            if task.casefold() == script_task:
+                self.b_task.setCurrentIndex(self.b_task.count() - 1)
+        if len(tasks) == 1:
+            self.b_task.setCurrentIndex(1)
+        self.b_task.currentIndexChanged.connect(self._task_changed)
+        options.addWidget(self.b_task)
+        self.b_select_subjects = QPushButton('Select Subjects')
+        self.b_select_subjects.clicked.connect(self.select_subjects)
+        options.addWidget(self.b_select_subjects)
+        options.addStretch(1)
+        layout.addLayout(options)
+
+        self.l_selection = QLabel()
+        self.l_status = QLabel()
+        self.l_status.setTextFormat(QtCore.Qt.TextFormat.PlainText)
+        self.l_status.setWordWrap(True)
+        self.log = QtWidgets.QPlainTextEdit()
+        self.log.setReadOnly(True)
+        layout.addWidget(self.l_selection)
+        layout.addWidget(self.log)
+        layout.addWidget(self.l_status)
+
+        buttons = QHBoxLayout()
+        buttons.addStretch(1)
+        self.b_submit = QPushButton('Generate Selected')
+        self.b_submit.clicked.connect(self.submit)
+        self.b_close = QPushButton('Close')
+        self.b_close.clicked.connect(self.close)
+        buttons.addWidget(self.b_submit)
+        buttons.addWidget(self.b_close)
+        layout.addLayout(buttons)
+        self._task_changed()
+
+    def _datasets(self):
+        task = self.b_task.currentData()
+        return [row for row in collect_task_datasets(self.bids_project, task)
+                if not getattr(row[2], 'is_emptyroom', False)]
+
+    def _task_changed(self):
+        self.selected_subjects = {subject for subject, _, _ in self._datasets()}
+        self._update_selection()
+
+    def _selected_datasets(self):
+        return [row for row in self._datasets() if row[0] in self.selected_subjects]
+
+    def _update_selection(self):
+        self.b_select_subjects.setEnabled(bool(self._datasets()))
+        count = len(self._selected_datasets())
+        self.l_selection.setText(
+            f'Subjects selected: {len(self.selected_subjects)}   MEG runs: {count}'
+        )
+        self.b_submit.setEnabled(count > 0)
+
+    def select_subjects(self):
+        subjects = sorted({subject for subject, _, _ in self._datasets()}, key=_natural_key)
+        dialog = SubjectSelectionDialog(subjects, self.selected_subjects, parent=self)
+        if dialog.exec() == QtWidgets.QDialog.DialogCode.Accepted:
+            self.selected_subjects = set(dialog.get_selected_subjects())
+            self._update_selection()
+
+    def submit(self):
+        if self.job_task is not None:
+            return
+        jobs = []
+        try:
+            if git_blob_hash(self.script) != self.script_hash:
+                raise ValueError('The processing script changed. Select it again.')
+            for _, info, dataset in self._selected_datasets():
+                mri = getattr(info, 'mri', None)
+                subjects_dir = getattr(info, 'subjects_dir', None) or (
+                    Path(self.bids_project.bids_root) / 'derivatives' / 'freesurfer' / 'subjects'
+                )
+                command = build_qa_command(
+                    self.script, self.script_hash, dataset.rel_path, subjects_dir,
+                    mri if mri != 'Multiple' else None,
+                )
+                jobs.append((dataset.fname, command))
+        except (OSError, ValueError, TypeError) as error:
+            self.l_status.setText(str(error))
+            return
+        if not jobs:
+            return
+        self.log.clear()
+        self.l_status.setText(f'Preparing {len(jobs)} QA jobs…')
+        for widget in (self.b_task, self.b_select_subjects, self.b_submit, self.b_close):
+            widget.setEnabled(False)
+        self.job_task = _QAJobTask(jobs, self.qa_root)
+        self.job_task.signals.progress.connect(self.log.appendPlainText)
+        self.job_task.signals.finished.connect(self._finished)
+        QtCore.QThreadPool.globalInstance().start(self.job_task)
+
+    def _finished(self, status):
+        self.job_task = None
+        self.l_status.setText(status)
+        self.b_task.setEnabled(True)
+        self.b_close.setEnabled(True)
+        self._update_selection()
+
+    def reject(self):
+        if self.job_task is None:
+            super().reject()
 
 
 def _natural_key(value):
@@ -2719,6 +2935,9 @@ class BIDS_Project_Window(QMainWindow):
         self.b_project_datproc = QPushButton('Batch Datproc')
         self.b_project_datproc.clicked.connect(self.open_project_datproc_dialog)
         top_buttons_layout.addWidget(self.b_project_datproc)
+        self.b_gen_qa_imgs = QPushButton('Gen QA Imgs')
+        self.b_gen_qa_imgs.clicked.connect(self.open_analysis_qa_dialog)
+        top_buttons_layout.addWidget(self.b_gen_qa_imgs)
         self.b_proc_review = QPushButton('ProcReview')
         self.b_proc_review.clicked.connect(self.open_proc_review_dialog)
         top_buttons_layout.addWidget(self.b_proc_review)
@@ -2855,6 +3074,28 @@ class BIDS_Project_Window(QMainWindow):
     def open_project_datproc_dialog(self):
         self.project_datproc_dialog = ProjectDatprocSubmissionDialog(self)
         self.project_datproc_dialog.exec()
+
+    def open_analysis_qa_dialog(self):
+        """Choose a processing script for subject-analysis QA."""
+        active = getattr(self, 'analysis_qa_dialog', None)
+        if active is not None and active.isVisible():
+            active.raise_()
+            active.activateWindow()
+            return
+        script, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self, 'Select processing script for QA images', DATPROC_DIR, 'Python scripts (*.py)',
+        )
+        if not script:
+            return
+        try:
+            dialog = AnalysisQADialog(self, script)
+        except (OSError, ValueError, TypeError) as error:
+            QMessageBox.warning(self, 'Cannot Generate QA Images', str(error))
+            return
+        if active is not None:
+            active.deleteLater()
+        self.analysis_qa_dialog = dialog
+        dialog.show()
 
     def open_proc_review_dialog(self):
         """Choose a template processing script and open its derivative review."""

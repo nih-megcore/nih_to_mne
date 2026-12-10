@@ -1022,6 +1022,7 @@ def test_project_window_task_filter_and_pagination(qapp):
         if isinstance(top_layout.itemAt(index).widget(), qt_gui_module.QPushButton)
     ]
     assert top_button_text[:2] == ["BIDS Directory", "Add Dataset"]
+    assert top_button_text[-3:] == ["Batch Datproc", "Gen QA Imgs", "ProcReview"]
 
     window.b_task_chooser.setCurrentIndex(1)
     window.filter_task_qa_vis()
@@ -1050,6 +1051,97 @@ def _write_review_script(path):
         "record = template.artifact('stc', description='face')\n"
         "save_if_requested(value, record, saver, False, logger)\n"
     )
+
+
+def test_gen_qa_imgs_chooses_script_and_all_runs_for_selected_subjects(
+    qapp, tmp_path, monkeypatch,
+):
+    subjects = {name: FakeBidsInfo(subject=name) for name in ("sub-01", "sub-02")}
+    subjects["sub-02"].meg_list.extend([
+        FakeMegDataset("task", "other run.ds", "/tmp/sub-02/other run.ds"),
+        FakeMegDataset("rest", "other rest.ds", "/tmp/sub-02/other rest.ds"),
+    ])
+    window = BIDS_Project_Window(
+        bids_project=FakeProject(subjects), gridsize_row=1, gridsize_col=2,
+    )
+    script = tmp_path / "task_v2.py"
+    _write_review_script(script)
+    replies = iter([("", ""), (str(script), "")])
+    monkeypatch.setattr(QtWidgets.QFileDialog, "getOpenFileName", lambda *_: next(replies))
+    window.b_gen_qa_imgs.click()
+    assert not hasattr(window, "analysis_qa_dialog")
+    window.b_gen_qa_imgs.click()
+    dialog = window.analysis_qa_dialog
+    assert dialog.b_task.currentData() == "task"
+    assert dialog.l_selection.text() == "Subjects selected: 2   MEG runs: 3"
+
+    def select_only_second(selector):
+        selector.selected_subjects = {"sub-02"}
+        return QtWidgets.QDialog.DialogCode.Accepted
+
+    def fake_run(jobs, qa_root, report):
+        submissions.extend(jobs)
+        report(f"Output {qa_root}")
+        return "Complete"
+
+    submissions = []
+    monkeypatch.setattr(SubjectSelectionDialog, "exec", select_only_second)
+    monkeypatch.setattr(qt_gui_module, "_run_qa_jobs", fake_run)
+    dialog.b_select_subjects.click()
+    assert dialog.l_selection.text() == "Subjects selected: 1   MEG runs: 2"
+    dialog.b_submit.click()
+    QtCore.QThreadPool.globalInstance().waitForDone(5000)
+    qapp.processEvents()
+    assert dialog.l_status.text() == "Complete"
+    assert Path("/tmp/fake_bids/derivatives/review/QAfiles").as_posix() in dialog.log.toPlainText()
+    assert [label for label, _ in submissions] == ["task.ds", "other run.ds"]
+    for _, command in submissions:
+        assert command[:2] == ["xvfb-run", "-a"]
+        assert command[command.index("--processing-script") + 1] == str(script)
+    assert submissions[1][1][submissions[1][1].index("--meg") + 1] == "/tmp/sub-02/other run.ds"
+    dialog.close()
+
+
+@pytest.mark.parametrize("backend", ["swarm", "sbatch", "local"])
+def test_qa_runner_selects_backend_and_preserves_each_command(tmp_path, monkeypatch, backend):
+    jobs = [(f"run-{run}", ["xvfb-run", "-a", "renderer", f"/data/run {run}"])
+            for run in range(12)]
+    available = {"swarm", "sbatch"} if backend == "swarm" else {backend}
+    monkeypatch.setattr(qt_gui_module.shutil, "which",
+                        lambda name: f"/bin/{name}" if name in available else None)
+    calls = []
+    messages = []
+
+    def fake_run(argv, **kwargs):
+        calls.append(argv)
+        if backend == "swarm":
+            swarmfile = Path(argv[argv.index("-f") + 1])
+            assert [shlex.split(line) for line in swarmfile.read_text().splitlines()] == [
+                command for _, command in jobs
+            ]
+            return SimpleNamespace(returncode=0, stdout="1122\n")
+        if backend == "sbatch":
+            return SimpleNamespace(returncode=0, stdout=f"{len(calls)};cluster\n")
+        kwargs["stdout"].write(b"QA RESULT: 4/4 images created\n")
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(qt_gui_module.subprocess, "run", fake_run)
+    status = qt_gui_module._run_qa_jobs(jobs, tmp_path, messages.append)
+    if backend == "swarm":
+        [argv] = calls
+        assert argv[0] == "/bin/swarm"
+        assert argv[argv.index("--bundle") + 1] == "5"
+        assert "1122" in messages[0]
+        assert "Swarm submitted" in status
+    elif backend == "sbatch":
+        assert [argv[0] for argv in calls] == ["/bin/sbatch"] * len(jobs)
+        assert [shlex.split(argv[-1]) for argv in calls] == [command for _, command in jobs]
+        assert "Slurm job 12" in messages[-1]
+        assert "12/12 runs submitted" in status
+    else:
+        assert calls == [command for _, command in jobs]
+        assert "QA RESULT: 4/4 images created" in messages[-1]
+        assert "12/12 runs rendered" in status
 
 
 def _finish_proc_review_scan(dialog, qapp):
