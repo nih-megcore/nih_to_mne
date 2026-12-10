@@ -273,7 +273,7 @@ class QAImageViewer(QtWidgets.QDialog):
         status = self.ratings[key] if tile.isEnabled() else "Image unavailable"
         tile.setText(f"{subject} · {task}\n{run.replace('_', ' · ')}\n{status}")
         color = _STATUS_COLORS.get(status, _STATUS_COLORS["Neutral"])
-        tile.setStyleSheet(f"QToolButton {{ border: 3px solid {color}; padding: 5px; }}")
+        tile.setStyleSheet(f"QToolButton {{ border: 4.5px solid {color}; padding: 5px; }}")
 
     def _cycle_rating(self, key):
         status = _NEXT_STATUS[self.ratings[key]]
