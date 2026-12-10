@@ -1022,7 +1022,7 @@ def test_project_window_task_filter_and_pagination(qapp):
         if isinstance(top_layout.itemAt(index).widget(), qt_gui_module.QPushButton)
     ]
     assert top_button_text[:2] == ["BIDS Directory", "Add Dataset"]
-    assert top_button_text[-3:] == ["Batch Datproc", "Gen QA Imgs", "ProcReview"]
+    assert top_button_text[-4:] == ["Batch Datproc", "Gen QA Imgs", "Review QA Imgs", "ProcReview"]
 
     window.b_task_chooser.setCurrentIndex(1)
     window.filter_task_qa_vis()
@@ -1051,6 +1051,35 @@ def _write_review_script(path):
         "record = template.artifact('stc', description='face')\n"
         "save_if_requested(value, record, saver, False, logger)\n"
     )
+
+
+def test_review_qa_button_opens_selected_images(qapp, tmp_path, monkeypatch):
+    from nih2mne.GUI.qt_compat import QtGui
+
+    project = FakeProject({"sub-01": FakeBidsInfo()})
+    project.bids_root = str(tmp_path)
+    window = BIDS_Project_Window(bids_project=project, gridsize_row=1, gridsize_col=1)
+    folder = tmp_path / "derivatives/review/QAfiles/sub-01/meg"
+    folder.mkdir(parents=True)
+    path = folder / "sub-01_task-rest_run-01_proc-filt_desc-qaBem_meg.png"
+    image = QtGui.QImage(24, 24, QtGui.QImage.Format.Format_RGB32)
+    image.fill(QtGui.QColor("black"))
+    assert image.save(str(path))
+
+    def pick_bem(dialog):
+        dialog.qa_type.setCurrentText("BEM")
+        dialog.open_button.click()
+        return dialog.result()
+
+    monkeypatch.setattr(qt_gui_module.QAImageSelectionDialog, "exec", pick_bem)
+    window.b_review_qa_imgs.click()
+    viewer = window.qa_image_viewer
+    assert viewer.isVisible()
+    assert [image.path for image in viewer.images] == [path]
+    window.b_review_qa_imgs.click()
+    assert window.qa_image_viewer is viewer
+    viewer.close()
+    window.close()
 
 
 def test_gen_qa_imgs_chooses_script_and_all_runs_for_selected_subjects(

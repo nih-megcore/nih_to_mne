@@ -19,7 +19,7 @@ from nih2mne.proc.derivative_review import analyze_processing_script
 from nih2mne.proc.megcore_utils import git_blob_hash, provenance_sidecar_path
 
 
-_DESCRIPTIONS = {
+QA_IMAGE_DESCRIPTIONS = {
     "BEM": "qaBem",
     "Coregistration": "qaCoreg",
     "Inflated brain": "qaParc",
@@ -67,7 +67,7 @@ def qa_image_paths(template):
         processing=template.filter_spec.processing_label, check=False,
     )
     paths = {}
-    for name, description in _DESCRIPTIONS.items():
+    for name, description in QA_IMAGE_DESCRIPTIONS.items():
         bids_path = base.copy().update(description=description)
         paths[name] = bids_path.directory / bids_path.basename
     return paths
@@ -390,7 +390,7 @@ def main(argv=None):
         parser.error(str(error))
     if app is not None:
         app.processEvents()
-    return int(count != len(_DESCRIPTIONS))
+    return int(count != len(QA_IMAGE_DESCRIPTIONS))
 
 
 if __name__ == "__main__":

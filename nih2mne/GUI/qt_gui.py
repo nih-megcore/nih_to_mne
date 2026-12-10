@@ -21,6 +21,7 @@ Layout:
 """
 
 from nih2mne.GUI.qt_compat import QtCore, QtGui, QtWidgets
+from nih2mne.GUI.analysis_qa_viewer import QAImageSelectionDialog, QAImageViewer, QAStatusWriter
 
 QApplication = QtWidgets.QApplication
 QMainWindow = QtWidgets.QMainWindow
@@ -2938,6 +2939,9 @@ class BIDS_Project_Window(QMainWindow):
         self.b_gen_qa_imgs = QPushButton('Gen QA Imgs')
         self.b_gen_qa_imgs.clicked.connect(self.open_analysis_qa_dialog)
         top_buttons_layout.addWidget(self.b_gen_qa_imgs)
+        self.b_review_qa_imgs = QPushButton('Review QA Imgs')
+        self.b_review_qa_imgs.clicked.connect(self.open_qa_image_viewer)
+        top_buttons_layout.addWidget(self.b_review_qa_imgs)
         self.b_proc_review = QPushButton('ProcReview')
         self.b_proc_review.clicked.connect(self.open_proc_review_dialog)
         top_buttons_layout.addWidget(self.b_proc_review)
@@ -3096,6 +3100,40 @@ class BIDS_Project_Window(QMainWindow):
             active.deleteLater()
         self.analysis_qa_dialog = dialog
         dialog.show()
+
+    def open_qa_image_viewer(self):
+        """Choose and open generated QA images for the current BIDS dataset."""
+        root = self.bids_project.bids_root
+        active = getattr(self, 'qa_image_viewer', None)
+        if active is not None and active.isVisible() and self._qa_viewer_root == root:
+            active.raise_()
+            active.activateWindow()
+            return
+        selector = QAImageSelectionDialog(root, DATPROC_DIR, self)
+        try:
+            if selector.exec() != QtWidgets.QDialog.DialogCode.Accepted:
+                return
+            if not hasattr(self, '_qa_status_writer'):
+                self._qa_status_writer = QAStatusWriter.for_application()
+                self._qa_status_writer.finished.connect(self._report_qa_save)
+            viewer = QAImageViewer(selector.qa_root, selector.qa_name, selector.images,
+                                   self._qa_status_writer, self)
+        except (OSError, ValueError) as error:
+            QMessageBox.warning(self, 'Cannot Open QA Images', str(error))
+            return
+        finally:
+            selector.deleteLater()
+        if active is not None:
+            active.close()
+            active.deleteLater()
+        self.qa_image_viewer = viewer
+        self._qa_viewer_root = root
+        viewer.show()
+
+    def _report_qa_save(self, path, key, _status, error):
+        if error is not None:
+            self.statusBar().showMessage(f"Could not save {' / '.join(key)} to {path} — {error}",
+                                         15000)
 
     def open_proc_review_dialog(self):
         """Choose a template processing script and open its derivative review."""
