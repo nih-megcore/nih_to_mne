@@ -85,6 +85,33 @@ def test_processing_script_selects_project_and_variant(qapp, tmp_path, monkeypat
     assert [image.path for image in dialog.images] == [matching]
 
 
+def test_image_grows_and_shrinks_with_viewer(qapp, tmp_path):
+    root = qa_output_root(tmp_path, "Study")
+    _image(root, "01")
+    images = list(iter_qa_images(root))
+    dialog = viewer_module.QAImageViewer(root, "BEM", images, viewer_module.QAStatusWriter())
+    dialog.show()
+    tile = dialog.tiles[images[0].key]
+
+    def image_size(window_width, window_height):
+        dialog.resize(window_width, window_height)
+        qapp.processEvents()
+        pixels = tile.grab().toImage()
+        navy = QtGui.QColor("navy")
+        mid_x, mid_y = pixels.width() // 2, pixels.height() // 2
+        width = sum(pixels.pixelColor(x, mid_y) == navy for x in range(pixels.width()))
+        height = sum(pixels.pixelColor(mid_x, y) == navy for y in range(pixels.height()))
+        return width, height
+
+    small = image_size(750, 480)
+    large = image_size(1200, 760)
+    assert large[0] > small[0] > 0
+    assert large[1] > small[1] > 0
+    assert large[0] / large[1] == pytest.approx(80 / 60, rel=0.02)
+    assert image_size(750, 480) == small
+    dialog.close()
+
+
 def test_tile_cycle_reopens_and_saves_after_close(qapp, tmp_path, monkeypatch):
     root = qa_output_root(tmp_path, "Study")
     for index in range(1, 8):

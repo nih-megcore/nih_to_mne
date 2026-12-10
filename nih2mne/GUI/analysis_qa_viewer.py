@@ -1,6 +1,7 @@
 """Qt selector and tiled reviewer for generated analysis QA images."""
 
 import logging
+import math
 
 from nih2mne.bids_templates import FilterSpec
 from nih2mne.dataQA.analysis_images import QA_IMAGE_DESCRIPTIONS, load_qa_script, qa_output_root
@@ -17,6 +18,8 @@ from nih2mne.GUI.qt_compat import QtCore, QtGui, QtWidgets
 
 _STATUS_COLORS = {"Neutral": "#777777", "Good": "#248347", "Bad": "#bd3935"}
 _NEXT_STATUS = dict(zip(QA_STATUSES, (*QA_STATUSES[1:], QA_STATUSES[0])))
+_TILE_BORDER = 4.5
+_TILE_PADDING = 5
 
 
 class QAImageSelectionDialog(QtWidgets.QDialog):
@@ -175,6 +178,49 @@ class QAStatusWriter(QtCore.QObject):
         self.finished.emit(path, key, status, error)
 
 
+class _QAImageTile(QtWidgets.QToolButton):
+    """Fit the full-resolution QA image above the rating caption."""
+
+    def __init__(self, path):
+        super().__init__()
+        reader = QtGui.QImageReader(str(path))
+        self._image = QtGui.QPixmap.fromImage(reader.read())
+        self.setEnabled(not self._image.isNull())
+        self.setToolTip(str(path) if self.isEnabled() else
+                        f"Cannot read {path}\n{reader.errorString()}")
+        self.setToolButtonStyle(QtCore.Qt.ToolButtonStyle.ToolButtonTextOnly)
+        policy = QtWidgets.QSizePolicy.Policy
+        self.setSizePolicy(policy.Expanding, policy.Expanding)
+
+    def paintEvent(self, event):
+        if self._image.isNull():
+            super().paintEvent(event)
+            return
+
+        # Keep the native button frame and draw the image and caption inside it.
+        option = QtWidgets.QStyleOptionToolButton()
+        self.initStyleOption(option)
+        option.text = ""
+        painter = QtWidgets.QStylePainter(self)
+        painter.drawComplexControl(QtWidgets.QStyle.ComplexControl.CC_ToolButton, option)
+
+        inset = math.ceil(_TILE_BORDER) + _TILE_PADDING
+        content = self.rect().adjusted(inset, inset, -inset, -inset)
+        alignment = QtCore.Qt.AlignmentFlag
+        caption_alignment = alignment.AlignHCenter | alignment.AlignBottom
+        caption = painter.boundingRect(content, caption_alignment, self.text())
+        painter.drawItemText(content, caption_alignment, option.palette, self.isEnabled(),
+                             self.text(), QtGui.QPalette.ColorRole.ButtonText)
+
+        content.setBottom(caption.top() - _TILE_PADDING - 1)
+        if not content.isEmpty():
+            size = self._image.size().scaled(content.size(), QtCore.Qt.AspectRatioMode.KeepAspectRatio)
+            target = QtCore.QRect(QtCore.QPoint(), size)
+            target.moveCenter(content.center())
+            painter.setRenderHint(QtGui.QPainter.RenderHint.SmoothPixmapTransform)
+            painter.drawPixmap(target, self._image)
+
+
 class QAImageViewer(QtWidgets.QDialog):
     """Review a single QA type in pages of six clickable image tiles."""
 
@@ -240,23 +286,8 @@ class QAImageViewer(QtWidgets.QDialog):
         self.tiles.clear()
         start = page * self.page_size
         for index, image in enumerate(self.images[start:start + self.page_size]):
-            tile = QtWidgets.QToolButton()
-            tile.setToolButtonStyle(QtCore.Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
-            policy = QtWidgets.QSizePolicy.Policy
-            tile.setSizePolicy(policy.Expanding, policy.Expanding)
-            size = QtCore.QSize(302, 208)
-            reader = QtGui.QImageReader(str(image.path))
-            scaled = reader.size()
-            if scaled.isValid():
-                scaled.scale(size, QtCore.Qt.AspectRatioMode.KeepAspectRatio)
-                reader.setScaledSize(scaled)
-            thumbnail = reader.read()
-            tile.setEnabled(not thumbnail.isNull())
-            tile.setToolTip(str(image.path) if tile.isEnabled() else
-                            f"Cannot read {image.path}\n{reader.errorString()}")
+            tile = _QAImageTile(image.path)
             if tile.isEnabled():
-                tile.setIcon(QtGui.QIcon(QtGui.QPixmap.fromImage(thumbnail)))
-                tile.setIconSize(size)
                 tile.clicked.connect(lambda checked=False, key=image.key: self._cycle_rating(key))
             self.grid.addWidget(tile, *divmod(index, self.columns))
             self.tiles[image.key] = tile
@@ -273,7 +304,9 @@ class QAImageViewer(QtWidgets.QDialog):
         status = self.ratings[key] if tile.isEnabled() else "Image unavailable"
         tile.setText(f"{subject} · {task}\n{run.replace('_', ' · ')}\n{status}")
         color = _STATUS_COLORS.get(status, _STATUS_COLORS["Neutral"])
-        tile.setStyleSheet(f"QToolButton {{ border: 4.5px solid {color}; padding: 5px; }}")
+        tile.setStyleSheet(
+            f"QToolButton {{ border: {_TILE_BORDER}px solid {color}; padding: {_TILE_PADDING}px; }}"
+        )
 
     def _cycle_rating(self, key):
         status = _NEXT_STATUS[self.ratings[key]]
