@@ -1064,10 +1064,11 @@ class _subject_bids_info(qa_mri_class, meglist_class):
                 if channels:
                     segment['ch_names'] = list(channels)
                 segments.append(segment)
-        return {
+        # Browser picks can supply NumPy strings, which safe_dump cannot encode.
+        return _as_yaml_data({
             'channels': list(dict.fromkeys([*bad_channels, *hidden_bads])),
             'segments': segments,
-        }
+        }, 'BADS')
 
     def save_meg_bads(self, rel_path, edited_raw, bad_channels, source_raw):
         """Save browser edits to the YAML entry for the plotted recording."""

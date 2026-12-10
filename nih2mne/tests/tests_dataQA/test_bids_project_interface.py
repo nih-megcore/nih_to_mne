@@ -286,7 +286,7 @@ def test_megqa_bads_round_trip_and_clear(tmp_path, monkeypatch, extension):
     edited.set_annotations(mne.Annotations(
         [0.5, 1.25, 2.0, 3.0, 3.25, 3.5], [0.1, 0.25, 0.5, 0.1, 0.1, 0.1],
         ['stim', 'BAD_jump', 'bAd_motion', 'BAD_', 'bad_  ', 'BAD motion']))
-    subject.save_meg_bads(dataset.rel_path, edited, ['MZC02'], source)
+    subject.save_meg_bads(dataset.rel_path, edited, [np.str_('MZC02')], source)
 
     data = yaml.safe_load(yaml_path.read_text())
     entries = {entry['rel_path']: entry['BADS'] for entry in data['meg_list']}
