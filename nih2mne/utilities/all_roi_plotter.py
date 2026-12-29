@@ -555,15 +555,37 @@ def _group_helmets(documents):
     return groups
 
 
-def _parcel_points(records, parcel_id):
+def _parcel_subjects(records, parcel_id):
     by_subject = {}
     for record in records:
         parcel = record["parcels"].get(parcel_id)
         if parcel is not None and parcel["centroid_m"] is not None:
-            by_subject.setdefault(record["entities"]["subject"], []).append(parcel["centroid_m"])
-    points = np.array([point for group in by_subject.values() for point in group]).reshape(-1, 3)
-    subject_means = np.array([np.mean(group, axis=0) for group in by_subject.values()]).reshape(-1, 3)
-    return points, subject_means
+            by_subject.setdefault(record["entities"]["subject"], []).append(parcel)
+    return list(by_subject.values())
+
+
+def _parcel_points(subjects):
+    groups = [[p["centroid_m"] for p in parcels] for parcels in subjects]
+    points = np.array([point for group in groups for point in group]).reshape(-1, 3)
+    means = np.array([np.mean(group, axis=0) for group in groups]).reshape(-1, 3)
+    return points, means
+
+
+def _mean_direction(vectors):
+    if vectors:
+        vector = np.mean(vectors, axis=0)
+        length = np.linalg.norm(vector)
+        if length > 1e-10:
+            return vector / length
+    return None
+
+
+def _parcel_directions(subjects):
+    directions = [
+        _mean_direction([p["orientation"] for p in parcels if p["orientation"] is not None])
+        for parcels in subjects
+    ]
+    return directions, _mean_direction([d for d in directions if d is not None])
 
 
 def _mean_sd(subject_means):
@@ -632,6 +654,8 @@ def _dashboard_window(groups):
             self.bounds = QtWidgets.QCheckBox("Show mean and 1 SD ellipsoid")
             options.addWidget(self.opposite)
             options.addWidget(self.bounds)
+            self.arrows = QtWidgets.QCheckBox("Show orientation arrows")
+            options.addWidget(self.arrows)
             options.addStretch()
             layout.addLayout(options)
             self.status = QtWidgets.QLabel()
@@ -646,6 +670,7 @@ def _dashboard_window(groups):
             self.helmet.currentIndexChanged.connect(self.update_helmet)
             self.parcel.currentIndexChanged.connect(self.update_points)
             self.opposite.toggled.connect(self.update_points)
+            self.arrows.toggled.connect(self.update_points)
             self.bounds.toggled.connect(self.update_points)
             self.update_helmet()
 
@@ -674,18 +699,19 @@ def _dashboard_window(groups):
                 )
             ]
             selected = self.parcel.currentText()
-            captions = [self.draw_parcel(filtered, selected, "#45c8ff", "#2498c7", "Selected")]
+            captions = [self.draw_parcel(filtered, selected, "#45c8ff", "#1683ad", "Selected")]
             if self.opposite.isChecked():
                 counterpart = _contralateral(selected)
                 if self.parcel.findText(counterpart) >= 0:
-                    captions.append(self.draw_parcel(filtered, counterpart, "#ffaf65", "#cf803c", "Contralateral"))
+                    captions.append(self.draw_parcel(filtered, counterpart, "#ffaf65", "#bd702f", "Contralateral"))
                 else:
                     captions.append(f"No exact atlas match for {counterpart}")
             self.status.setText("  |  ".join(captions))
             self.plotter.render()
 
         def draw_parcel(self, records, parcel_id, color, mean_color, label):
-            points, subject_means = _parcel_points(records, parcel_id)
+            subjects = _parcel_subjects(records, parcel_id)
+            points, subject_means = _parcel_points(subjects)
             if not len(points):
                 return f"{label} {parcel_id} · No locations for these filters"
             self.roi_actors.append(self.plotter.add_points(
@@ -694,6 +720,19 @@ def _dashboard_window(groups):
             ))
             count = len(subject_means)
             caption = f"{label} {parcel_id} · {count} subjects · {len(points)} recordings"
+            if self.arrows.isChecked():
+                directions, group_direction = _parcel_directions(subjects)
+                if count > 1:
+                    for center, direction in zip(subject_means, directions):
+                        if direction is not None:
+                            self.draw_arrow(center, direction, color, 0.03)
+                if group_direction is not None:
+                    self.draw_arrow(subject_means.mean(axis=0), group_direction, mean_color, 0.06)
+                else:
+                    caption += " · Group orientation unavailable"
+                missing = sum(direction is None for direction in directions)
+                if missing:
+                    caption += f" · Subjects without orientation: {missing}"
             if self.bounds.isChecked():
                 mean, sd = _mean_sd(subject_means)
                 self.roi_actors.append(self.plotter.add_mesh(
@@ -717,10 +756,17 @@ def _dashboard_window(groups):
                     mesh = pv.Sphere(radius=1)
                     mesh.points = (mean + mesh.points * sd) * 1000
                 self.roi_actors.append(self.plotter.add_mesh(
-                    mesh, color=color, opacity=0.24,
+                    mesh, color=mean_color, opacity=0.35,
                     reset_camera=False, render=False,
                 ))
             return caption
+
+        def draw_arrow(self, center, direction, color, shaft_radius):
+            arrow = pv.Arrow(start=center * 1000, direction=direction, scale=12,
+                             shaft_radius=shaft_radius, tip_radius=shaft_radius * 2.5)
+            self.roi_actors.append(self.plotter.add_mesh(
+                arrow, color=color, reset_camera=False, render=False,
+            ))
 
         def closeEvent(self, event):
             self.plotter.close()

@@ -205,7 +205,7 @@ def test_mean_sd_uses_equal_subject_weights():
         _document("02", [.0, .01, .0]), _document("03", [.0, .0, .01]),
         _document("04", [.0, .0, .0]),
     ]
-    points, subject_means = roi._parcel_points(records, "parcel-lh")
+    points, subject_means = roi._parcel_points(roi._parcel_subjects(records, "parcel-lh"))
     assert len(points) == 5 and len(subject_means) == 4
     mean, sd = roi._mean_sd(subject_means)
     np.testing.assert_allclose(mean, [.0025, .0025, .0025])
@@ -217,7 +217,24 @@ def test_mean_sd_uses_equal_subject_weights():
     other = roi._contralateral("parcel-lh")
     assert other == "parcel-rh"
     assert roi._contralateral(other) == "parcel-lh"
-    assert not len(roi._parcel_points(records, other)[0])
+    assert not len(roi._parcel_points(roi._parcel_subjects(records, other))[0])
     assert len(roi._group_helmets(records)) == 1
     records[-1]["helmet"]["vertices_m"][0][2] += .01
     assert len(roi._group_helmets(records)) == 2
+
+
+
+def test_orientation_averages_and_cancellation():
+    records = [_document(sub, [i, 0, 0]) for i, sub in enumerate(["1", "1", "2", "3"])]
+    for record, vector in zip(records, [[1, 0, 0], [1, 0, 0], [0, 1, 0], None]):
+        record["parcels"]["parcel-lh"]["orientation"] = vector
+    subjects = roi._parcel_subjects(records, "parcel-lh")
+    np.testing.assert_allclose(roi._parcel_points(subjects)[1][:, 0], [.5, 2, 3])
+    directions, group = roi._parcel_directions(subjects)
+    assert directions[-1] is None
+    np.testing.assert_allclose(group, np.array([1, 1, 0]) / np.sqrt(2))
+    np.testing.assert_allclose(roi._parcel_directions(subjects[:1])[1], [1, 0, 0])
+    subjects[1][0]["orientation"] = [-1, 0, 0]
+    assert roi._parcel_directions(subjects)[1] is None
+    subjects[0][0]["orientation"] = [-1, 0, 0]
+    assert roi._parcel_directions(subjects)[0][0] is None
