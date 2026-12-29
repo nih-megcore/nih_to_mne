@@ -561,7 +561,7 @@ def _parcel_subjects(records, parcel_id):
         parcel = record["parcels"].get(parcel_id)
         if parcel is not None and parcel["centroid_m"] is not None:
             by_subject.setdefault(record["entities"]["subject"], []).append(parcel)
-    return list(by_subject.values())
+    return by_subject
 
 
 def _parcel_points(subjects):
@@ -604,8 +604,9 @@ def _contralateral(parcel_id):
 
 
 def _dashboard_window(groups):
-    from nih2mne.GUI.qt_compat import QtWidgets
+    from nih2mne.GUI.qt_compat import QtCore, QtWidgets
 
+    from vtkmodules.vtkRenderingCore import vtkPointPicker
     import pyvista as pv
     from pyvistaqt import QtInteractor
 
@@ -667,12 +668,41 @@ def _dashboard_window(groups):
             self.plotter.set_background("#151e29")
             self.plotter.add_axes(xlabel="Device X", ylabel="Device Y", zlabel="Device Z")
             self.roi_actors = []
+            self.hover_picker = vtkPointPicker()
+            self.hover_picker.PickFromListOn()
+            self.plotter.interactor.installEventFilter(self)
             self.helmet.currentIndexChanged.connect(self.update_helmet)
             self.parcel.currentIndexChanged.connect(self.update_points)
             self.opposite.toggled.connect(self.update_points)
             self.arrows.toggled.connect(self.update_points)
             self.bounds.toggled.connect(self.update_points)
             self.update_helmet()
+
+        def eventFilter(self, widget, event):
+            if event.type() == QtCore.QEvent.Type.ToolTip and widget is self.plotter.interactor:
+                width, height = self.plotter.render_window.GetSize()
+                pos = event.pos()
+                x = pos.x() * width / max(1, widget.width())
+                y = height - 1 - pos.y() * height / max(1, widget.height())
+                label = self.hover_label(x, y)
+                if label:
+                    region = QtCore.QRect(pos.x() - 2, pos.y() - 2, 5, 5)
+                    QtWidgets.QToolTip.showText(event.globalPos(), label, widget, region)
+                else:
+                    QtWidgets.QToolTip.hideText()
+                    event.ignore()
+                return True
+            return super().eventFilter(widget, event)
+
+        def hover_label(self, x, y):
+            width, height = self.plotter.render_window.GetSize()
+            self.hover_picker.SetTolerance(5 / max(1, np.hypot(width, height)))
+            if self.hover_picker.Pick(x, y, 0, self.plotter.renderer):
+                index = self.hover_picker.GetPointId()
+                if index >= 0:
+                    labels = self.hover_picker.GetDataSet().GetPointData().GetAbstractArray("hover_label")
+                    return labels.GetValue(index)
+            return None
 
         def update_helmet(self):
             vertices, triangles, _ = groups[self.helmet.currentIndex()]
@@ -687,6 +717,8 @@ def _dashboard_window(groups):
             self.plotter.reset_camera()
 
         def update_points(self):
+            QtWidgets.QToolTip.hideText()
+            self.hover_picker.InitializePickList()
             for actor in self.roi_actors:
                 self.plotter.remove_actor(actor, reset_camera=False, render=False)
             self.roi_actors.clear()
@@ -711,17 +743,24 @@ def _dashboard_window(groups):
 
         def draw_parcel(self, records, parcel_id, color, mean_color, label):
             subjects = _parcel_subjects(records, parcel_id)
-            points, subject_means = _parcel_points(subjects)
+            points, subject_means = _parcel_points(subjects.values())
             if not len(points):
                 return f"{label} {parcel_id} · No locations for these filters"
-            self.roi_actors.append(self.plotter.add_points(
-                points * 1000, color=color, opacity=0.60, point_size=10,
+            cloud = pv.PolyData(points * 1000)
+            cloud.point_data["hover_label"] = [
+                f"sub-{subject} ({parcel_id})" for subject, parcels in subjects.items()
+                for _ in parcels
+            ]
+            actor = self.plotter.add_points(
+                cloud, color=color, opacity=0.60, point_size=10,
                 render_points_as_spheres=True, reset_camera=False, render=False,
-            ))
+            )
+            self.roi_actors.append(actor)
+            self.hover_picker.AddPickList(actor)
             count = len(subject_means)
             caption = f"{label} {parcel_id} · {count} subjects · {len(points)} recordings"
             if self.arrows.isChecked():
-                directions, group_direction = _parcel_directions(subjects)
+                directions, group_direction = _parcel_directions(subjects.values())
                 if count > 1:
                     for center, direction in zip(subject_means, directions):
                         if direction is not None:
