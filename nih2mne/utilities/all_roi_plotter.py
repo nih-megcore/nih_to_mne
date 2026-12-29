@@ -23,7 +23,6 @@ from mne_bids import BIDSPath, find_matching_paths, get_bids_path_from_fname, re
 from mne_bids.config import ALLOWED_DATATYPE_EXTENSIONS, BIDS_VERSION
 import nibabel as nib
 import numpy as np
-from scipy.stats import f
 import yaml
 
 
@@ -567,21 +566,14 @@ def _parcel_points(records, parcel_id):
     return points, subject_means
 
 
-def _mean_bounds(subject_means):
-    """Return the mean and a linear map from the unit sphere to its 95% region."""
+def _mean_sd(subject_means):
+    """Return the subject-weighted mean and sample SD along device X, Y, Z."""
     mean = subject_means.mean(axis=0)
-    count, dimensions = subject_means.shape
-    if count <= dimensions:
-        return mean, None, "Need at least four subjects"
-    covariance = np.cov(subject_means, rowvar=False)
-    if np.linalg.matrix_rank(covariance) != dimensions:
-        return mean, None, "Subject locations have singular covariance"
-    eigenvalues, eigenvectors = np.linalg.eigh(covariance)
-    if np.any(eigenvalues <= 0):
-        return mean, None, "Subject locations have singular covariance"
-    scale = dimensions * (count - 1) / (count * (count - dimensions))
-    radii = np.sqrt(eigenvalues * scale * f.ppf(0.95, dimensions, count - dimensions))
-    return mean, eigenvectors * radii, None
+    if len(subject_means) == 1:
+        return mean, None
+    sd = subject_means.std(axis=0, ddof=1)
+    sd[np.ptp(subject_means, axis=0) == 0] = 0
+    return mean, sd
 
 
 def _contralateral(parcel_id):
@@ -637,7 +629,7 @@ def _dashboard_window(groups):
 
             options = QtWidgets.QHBoxLayout()
             self.opposite = QtWidgets.QCheckBox("Show contralateral parcel")
-            self.bounds = QtWidgets.QCheckBox("Show mean and 95% confidence bounds")
+            self.bounds = QtWidgets.QCheckBox("Show mean and 1 SD ellipsoid")
             options.addWidget(self.opposite)
             options.addWidget(self.bounds)
             options.addStretch()
@@ -682,17 +674,17 @@ def _dashboard_window(groups):
                 )
             ]
             selected = self.parcel.currentText()
-            captions = [self.draw_parcel(filtered, selected, "#45c8ff", "Selected")]
+            captions = [self.draw_parcel(filtered, selected, "#45c8ff", "#2498c7", "Selected")]
             if self.opposite.isChecked():
                 counterpart = _contralateral(selected)
                 if self.parcel.findText(counterpart) >= 0:
-                    captions.append(self.draw_parcel(filtered, counterpart, "#ffaf65", "Contralateral"))
+                    captions.append(self.draw_parcel(filtered, counterpart, "#ffaf65", "#cf803c", "Contralateral"))
                 else:
                     captions.append(f"No exact atlas match for {counterpart}")
             self.status.setText("  |  ".join(captions))
             self.plotter.render()
 
-        def draw_parcel(self, records, parcel_id, color, label):
+        def draw_parcel(self, records, parcel_id, color, mean_color, label):
             points, subject_means = _parcel_points(records, parcel_id)
             if not len(points):
                 return f"{label} {parcel_id} · No locations for these filters"
@@ -703,17 +695,29 @@ def _dashboard_window(groups):
             count = len(subject_means)
             caption = f"{label} {parcel_id} · {count} subjects · {len(points)} recordings"
             if self.bounds.isChecked():
-                mean, axes, reason = _mean_bounds(subject_means)
+                mean, sd = _mean_sd(subject_means)
                 self.roi_actors.append(self.plotter.add_mesh(
-                    pv.Sphere(radius=2.5, center=mean * 1000), color=color,
+                    pv.Sphere(radius=2.5, center=mean * 1000), color=mean_color,
                     reset_camera=False, render=False,
                 ))
-                if axes is None:
-                    return f"{caption} · Bounds unavailable. {reason}."
-                ellipsoid = pv.Sphere(radius=1)
-                ellipsoid.points = (ellipsoid.points @ axes.T + mean) * 1000
+                if sd is None:
+                    return f"{caption} · At least two subjects are needed for SD."
+                active = np.flatnonzero(sd)
+                if len(active) == 0:
+                    return f"{caption} · Zero spread across subjects."
+                if len(active) == 1:
+                    mesh = pv.Line((mean - sd) * 1000, (mean + sd) * 1000)
+                elif len(active) == 2:
+                    angles = np.linspace(0, 2 * np.pi, 100, endpoint=False)
+                    ring = np.zeros((len(angles), 3))
+                    ring[:, active] = np.column_stack((np.cos(angles), np.sin(angles)))
+                    mesh = pv.PolyData((mean + ring * sd) * 1000,
+                                       np.r_[len(ring), np.arange(len(ring))])
+                else:
+                    mesh = pv.Sphere(radius=1)
+                    mesh.points = (mean + mesh.points * sd) * 1000
                 self.roi_actors.append(self.plotter.add_mesh(
-                    ellipsoid, color=color, opacity=0.24,
+                    mesh, color=color, opacity=0.24,
                     reset_camera=False, render=False,
                 ))
             return caption

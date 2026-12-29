@@ -199,7 +199,7 @@ def test_yaml_round_trip_and_atomic_no_clobber(tmp_path):
         roi._load_locations(output)
 
 
-def test_mean_bounds_use_equal_subject_weights_and_report_unavailable():
+def test_mean_sd_uses_equal_subject_weights():
     records = [
         _document("01", [.0, .0, .0]), _document("01", [.02, .0, .0]),
         _document("02", [.0, .01, .0]), _document("03", [.0, .0, .01]),
@@ -207,14 +207,13 @@ def test_mean_bounds_use_equal_subject_weights_and_report_unavailable():
     ]
     points, subject_means = roi._parcel_points(records, "parcel-lh")
     assert len(points) == 5 and len(subject_means) == 4
-    mean, axes, reason = roi._mean_bounds(subject_means)
+    mean, sd = roi._mean_sd(subject_means)
     np.testing.assert_allclose(mean, [.0025, .0025, .0025])
-    np.testing.assert_allclose(
-        axes @ axes.T, np.cov(subject_means, rowvar=False) * (9 / 4) * roi.f.ppf(.95, 3, 1),
-    )
-    assert reason is None
-    assert roi._mean_bounds(subject_means[:3])[2] == "Need at least four subjects"
-    assert "singular" in roi._mean_bounds(np.zeros((4, 3)))[2]
+    np.testing.assert_allclose(sd, [.005, .005, .005])
+    assert roi._mean_sd(subject_means[:1])[1] is None
+    for delta in ([0, 0, 0], [1, 0, 0], [1, 2, 0], [1, 2, 3]):
+        pair = np.array([[0, 0, 0], delta])
+        np.testing.assert_allclose(roi._mean_sd(pair)[1], np.array(delta) / np.sqrt(2))
     other = roi._contralateral("parcel-lh")
     assert other == "parcel-rh"
     assert roi._contralateral(other) == "parcel-lh"
